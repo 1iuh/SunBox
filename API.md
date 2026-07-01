@@ -7,6 +7,7 @@ SunBox exposes a small HTTP API for status queries and configuration updates.
 - Base protocol: `HTTP`
 - Default port: `80`
 - Response format: `application/json`
+- CORS: all responses include `Access-Control-Allow-Origin: *`; OPTIONS preflight returns `204`
 - Device role: temperature control system for day/night modes
 
 ## Hardware Mapping

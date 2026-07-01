@@ -514,7 +514,14 @@ String buildStatusJson() {
   return json;
 }
 
+void applyCorsHeaders() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+}
+
 void sendJson(int code, const String& body) {
+  applyCorsHeaders();
   server.send(code, "application/json", body);
 }
 
@@ -799,6 +806,12 @@ void handleUpdatePins() {
 }
 
 void handleNotFound() {
+  // CORS 预检请求(OPTIONS):浏览器跨域 POST/GET 前会先发 OPTIONS 探测,这里统一放行
+  if (server.method() == HTTP_OPTIONS) {
+    applyCorsHeaders();
+    server.send(204, "text/plain", "");
+    return;
+  }
   sendJson(404, "{\"error\":\"not found\"}");
 }
 
