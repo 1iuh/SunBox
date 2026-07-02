@@ -39,14 +39,33 @@ Precedence (highest wins): global power switch off → manual relay override (60
 
 ### `GET /`
 
-Returns a simple API description.
+Returns the bundled web UI (gzip-compressed HTML). Requires that `web_assets.gz.h` was
+generated before compiling (run `tools/gen_web_assets.ps1` after dropping the `*.gz`
+files into `web/`). If not bundled, falls back to a JSON API description.
 
-#### Response Example
+The build script recursively scans `web/` for `*.gz` and maps each to a request path
+(`web/` is the web root, `.gz` suffix stripped). This supports Vite-style hashed output
+(e.g. `web/assets/index-C2VtJ0GX.css.gz` → `/assets/index-C2VtJ0GX.css`); the firmware
+looks assets up by path, so hash changes need no code edits.
+
+**Bundled (web assets present):**
+
+| Header | Value |
+| --- | --- |
+| `Content-Type` | inferred from extension (`text/html`, `text/css`, ...) |
+| `Content-Encoding` | `gzip` |
+| `Cache-Control` | `max-age=86400` |
+
+Other bundled assets (any `*.gz` under `web/`, e.g. `/assets/*`) are served the same
+way via path lookup in `handleNotFound`. MIME is inferred by extension; unmapped paths
+return `404`.
+
+**Fallback (no web assets bundled):**
 
 ```json
 {
   "name": "SunBox",
-  "message": "Use /api/status, /api/config, /api/config/reset",
+  "message": "Use /api/status, /api/rules, /api/config/reset, /api/power, /api/relays, /api/pins",
   "configPostFormat": "JSON or form fields"
 }
 ```
@@ -68,6 +87,7 @@ Returns current runtime status, sensor state, relay state, pins, and active conf
 - `pins`: current pin mapping
 - `relays`: current relay output state
 - `rules`: current active mode rules (schedule + temperature thresholds + per-relay roles)
+- `webui`: web UI remote-update state (see `GET /api/webui`): `enabled`, `manifestUrl`, `installedVersion`, `remoteVersion`, `autoCheckIntervalMin`, `busy`, `state`, `lastResult`, `assetCount`, `bootChecked`
 
 #### Response Example
 
@@ -110,6 +130,18 @@ Returns current runtime status, sensor state, relay state, pins, and active conf
     "nightNightHeatRole": 2,
     "nightUvbRole": 0,
     "nightReservedRole": 0
+  },
+  "webui": {
+    "enabled": true,
+    "manifestUrl": "http://192.168.1.50/sunbox/manifest.json",
+    "installedVersion": "20260702-1",
+    "remoteVersion": "20260702-1",
+    "autoCheckIntervalMin": 60,
+    "busy": false,
+    "state": "done",
+    "lastResult": "ok",
+    "assetCount": 3,
+    "bootChecked": true
   }
 }
 ```
@@ -478,6 +510,199 @@ Duplicate pins:
   "error": "pins must be unique"
 }
 ```
+
+### `GET /api/webui`
+
+Returns the web UI remote-update configuration and runtime state. Also embedded as the `webui` field of `GET /api/status`.
+
+#### Response Fields
+
+- `enabled`: `true` when a `manifestUrl` is configured
+- `manifestUrl`: URL of the remote manifest (`http://` only; empty when disabled)
+- `installedVersion`: version string of the assets currently held in RAM (empty until first successful update)
+- `remoteVersion`: version reported by the most recently fetched manifest
+- `autoCheckIntervalMin`: periodic check interval in minutes (`0` = boot check only, no polling)
+- `busy`: `true` while an update is in progress
+- `state`: `idle` | `fetching-manifest` | `downloading` | `applying` | `done` | `error`
+- `lastResult`: human-readable outcome of the last attempt, e.g. `ok`, `up-to-date`, `manifest download failed`, `sha256 mismatch: /assets/x.js`, `manifestUrl not set`, `update timeout`
+- `assetCount`: number of remote assets currently held in RAM
+- `bootChecked`: whether the boot-time check has already run
+
+#### Response Example
+
+```json
+{
+  "enabled": true,
+  "manifestUrl": "http://192.168.1.50/sunbox/manifest.json",
+  "installedVersion": "20260702-1",
+  "remoteVersion": "20260702-1",
+  "autoCheckIntervalMin": 60,
+  "busy": false,
+  "state": "done",
+  "lastResult": "ok",
+  "assetCount": 3,
+  "bootChecked": true
+}
+```
+
+### `POST /api/webui/config`
+
+Configures the web UI remote update. Either or both fields may be provided. Persisted to NVS.
+
+Supports:
+
+- JSON request body
+- Form fields
+
+#### JSON Request Example
+
+```json
+{
+  "manifestUrl": "http://192.168.1.50/sunbox/manifest.json",
+  "intervalMin": 60
+}
+```
+
+#### Request Fields
+
+- `manifestUrl`: absolute URL of the manifest. Must start with `http://` (HTTPS is not supported). Empty string disables remote update (falls back to the built-in UI). Max 200 chars. Changing the URL clears `installedVersion` so the next check forces a re-download.
+- `intervalMin`: periodic check interval in minutes, `0`–`10080`. `0` disables polling (the boot-time check still runs once if `manifestUrl` is set).
+
+#### Success Response Example
+
+```json
+{
+  "ok": true,
+  "webui": {
+    "enabled": true,
+    "manifestUrl": "http://192.168.1.50/sunbox/manifest.json",
+    "installedVersion": "",
+    "remoteVersion": "",
+    "autoCheckIntervalMin": 60,
+    "busy": false,
+    "state": "idle",
+    "lastResult": "",
+    "assetCount": 0,
+    "bootChecked": false
+  }
+}
+```
+
+#### Error Responses
+
+Neither field provided:
+
+```json
+{
+  "error": "provide manifestUrl and/or intervalMin"
+}
+```
+
+Bad URL scheme:
+
+```json
+{
+  "error": "manifestUrl must start with http:// (HTTPS not supported)"
+}
+```
+
+### `POST /api/webui/check`
+
+Triggers an immediate remote-update check. Non-blocking: it starts the update state machine and returns at once. Poll `GET /api/webui` (watch `state`/`lastResult`) to observe progress.
+
+#### Response
+
+- `202` if the check was started (`"ok": true`)
+- `409` if an update is already in progress or cannot start (`"ok": false`, e.g. `manifestUrl` not set or WiFi down)
+
+#### Response Example (started)
+
+```json
+{
+  "ok": true,
+  "webui": {
+    "enabled": true,
+    "manifestUrl": "http://192.168.1.50/sunbox/manifest.json",
+    "installedVersion": "",
+    "remoteVersion": "",
+    "autoCheckIntervalMin": 60,
+    "busy": true,
+    "state": "fetching-manifest",
+    "lastResult": "",
+    "assetCount": 0,
+    "bootChecked": true
+  }
+}
+```
+
+## Web UI Remote Update
+
+The web UI can be updated over the network without reflashing the firmware.
+
+### How it works
+
+1. The device fetches the **manifest** (a small JSON file) from `manifestUrl` over HTTP.
+2. If the manifest `version` differs from the previously applied version, it downloads each listed gzip asset into RAM and verifies its `size` and (if present) `sha256`.
+3. On success it atomically replaces the served UI with the downloaded assets.
+4. The built-in UI (compiled into flash) remains as the fallback while no remote asset matches a request path.
+
+### Serving priority
+
+For each request path, remote assets (RAM) take precedence over the built-in flash assets. If no remote asset matches, the built-in one is used. This means the built-in UI is still served until the first successful remote update completes.
+
+### Manifest format
+
+Generated by `tools/gen_web_manifest.ps1`:
+
+```json
+{
+  "version": "20260702-1",
+  "assets": [
+    {
+      "path": "/",
+      "url": "http://192.168.1.50/sunbox/index.html.gz",
+      "size": 543,
+      "sha256": "ff5517241e21a299156f9c8f2880b9a139e1d878b6e736f009e6abc42db770d0",
+      "encoding": "gzip"
+    },
+    {
+      "path": "/assets/index-C2VtJ0GX.css",
+      "url": "http://192.168.1.50/sunbox/assets/index-C2VtJ0GX.css.gz",
+      "size": 4283,
+      "sha256": "c78d06a8d99229c06974db70a30a58fe42cae8a44dfcaf282cb22b7da73d93af",
+      "encoding": "gzip"
+    },
+    {
+      "path": "/assets/index-P9HrwScv.js",
+      "url": "http://192.168.1.50/sunbox/assets/index-P9HrwScv.js.gz",
+      "size": 32812,
+      "sha256": "219ab05ef13cbc205b6c64de2a3f8f37080f3545b9cc3b96d9aae45dd9e902d2",
+      "encoding": "gzip"
+    }
+  ]
+}
+```
+
+### Manifest fields
+
+- `version`: arbitrary string; changing it triggers a re-download. Bump it whenever you publish new assets.
+- `assets[].path`: request path. Mapping matches `tools/gen_web_assets.ps1` (`web/` is the web root, `.gz` stripped, `index.html` → `/`).
+- `assets[].url`: **absolute** URL of the gzip file to download (served by your host).
+- `assets[].size`: size in bytes of the gzip file (download length is checked against this).
+- `assets[].sha256`: SHA-256 of the gzip bytes, lowercase hex. Optional; if present, the download is verified against it.
+- `assets[].encoding`: `"gzip"` → served with `Content-Encoding: gzip` (default when omitted).
+
+MIME types are inferred by the device from the request path extension (same rules as the build script); the manifest does not carry MIME.
+
+### Hosting
+
+Any static HTTP server works. Put the `web/` directory (including `manifest.json` and all `*.gz`) at a base path, e.g. `http://192.168.1.50/sunbox/`, then point `manifestUrl` at `…/manifest.json`.
+
+### Lifecycle notes
+
+- Remote assets live in **RAM only** and are lost on reboot, so the device re-checks on every boot (and on the configured interval).
+- The update runs as a non-blocking state machine (one network transaction per `loop()` tick), so temperature control and the HTTP API keep working during an update.
+- HTTP only. Self-signed or expired HTTPS certificates are not supported.
 
 ## Default Configuration
 

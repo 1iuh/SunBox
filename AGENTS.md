@@ -43,6 +43,7 @@ HTTP API 的完整契约（端点、字段、校验规则、示例）见 [`API.m
 - **传感器不可用哨兵**：温度/湿度读数用 `NAN` 表示不可用，JSON 序列化用 `floatJsonValue()` 输出 `null`，判断用 `isnan()`。`HEAT` 角色在温度为 `NAN` 时保持关闭（安全默认）。
 - **昼夜模式判定**：由 `determineIsDayMode()` + `isTimeInRange()` 处理跨午夜区间。NTP 未同步时**默认按白天模式**（避免加热全关）。
 - **继电器引脚可配置**：`RELAY_*_PIN` 不再是 `const`，而是运行时可经 `POST /api/pins` 配置并持久化的变量；出厂默认值在 `DEFAULT_RELAY_*_PIN` 常量。引脚校验白名单见 `isValidRelayPin()`（ESP32-C3 安全 GPIO）。
+- **Web UI 远程热更新（无文件系统）**：识别到远端有新版本后，用 `HTTPClient` 从 `manifestUrl` 拉 manifest，按其中条目把 gzip 资源下载到 **RAM**（`remoteAssets[]`），原子替换内置 UI。资源仅驻内存、重启丢失，故开机/轮询重新检查。服务优先级：远端 `remoteAssets` > 内置 `WEB_ASSETS`（PROGMEM）。更新走**非阻塞状态机** `tickWebUpdate()`（`FETCH_MANIFEST→DOWNLOAD→APPLY→DONE`，每次 `loop()` 至多一个网络事务，失败→`ERROR` 并保留旧资源，绝不半空）。仅 HTTP（`http://`），不支持 HTTPS。相关：`loadWebUiConfig`/`saveWebUiConfig`（Preferences 键 `mfUrl`/`wuiInt`/`wuiVer`）、`downloadToBuffer`、`parseManifest`、`verifySha256Hex`、`requestWebUpdate`、`handleWebUpdateSchedule`。manifest 由 `tools/gen_web_manifest.ps1` 生成（契约见 `API.md` 的 Web UI Remote Update 节）。新增 web 资源/改路径映射时，`gen_web_assets.ps1` 与 `gen_web_manifest.ps1` 的 `Get-UrlPath` 必须保持一致。
 - **常量风格**：引脚用 `uint8_t`，时间间隔用 `unsigned long` + `_MS` 后缀常量，字符串常量用 `const char*`。
 
 ## 编辑检查清单
@@ -53,3 +54,5 @@ HTTP API 的完整契约（端点、字段、校验规则、示例）见 [`API.m
 - [ ] 动了阈值或模式逻辑 → 是否走 `computeRelayState`？滞回行为是否保留？`NAN` 路径是否安全？
 - [ ] `loop()` 里没有引入阻塞调用。
 - [ ] 没有直接 `digitalWrite` 继电器引脚（应走 `setRelay`）。
+- [ ] 动了 web UI 远程更新逻辑 → 是否走 `tickWebUpdate` 状态机？每个网络事务是否控制在一次 `loop()` 内？失败路径是否保留旧 `remoteAssets` 不被清空？是否在 `API.md` 的 Web UI Remote Update 节同步了 manifest 字段/契约？
+- [ ] 改了 web 资源或路径映射 → `tools/gen_web_assets.ps1` 与 `tools/gen_web_manifest.ps1` 的 `Get-UrlPath` 是否一致？manifest 的 `version` 是否需要 bump？

@@ -1,9 +1,59 @@
 #include <WiFi.h>
+#include <WiFiClient.h>
+#include <HTTPClient.h>
 #include <WebServer.h>
 #include <Preferences.h>
 #include <Wire.h>
 #include <Adafruit_AHTX0.h>
 #include <time.h>
+#include <mbedtls/sha256.h>
+
+// 预压缩的 Web 前端资源(gzip)。由 tools/gen_web_assets.ps1 从 web/*.gz 生成。
+// 头文件不存在时 WEB_UI_ENABLED=0,/ 仍返回 JSON 说明,保持向后兼容。
+#if __has_include("web_assets.gz.h")
+  #include "web_assets.gz.h"
+  #define WEB_UI_ENABLED 1
+#else
+  #define WEB_UI_ENABLED 0
+#endif
+
+// ====== Web UI 远程热更新(HTTP + 内存,无文件系统) ======
+// 识别到远端有新版本后,按 manifest 从指定 URL 拉取 gzip 资源到 RAM,
+// 替换内置 UI 提供服务。资源仅驻内存,重启后丢失,故每次开机/轮询重新检查。
+const int    WEB_MAX_ASSETS        = 12;      // 单次最多拉取的资源条目
+const size_t WEB_MAX_ASSET_BYTES   = 100000;  // 单个文件上限(字节)
+const size_t WEB_MAX_MANIFEST_BYTES = 8000;   // manifest 体积上限
+const int    WEB_MANIFEST_URL_MAX  = 200;     // manifestUrl 最大长度
+const unsigned long WEB_UPDATE_TIMEOUT_MS = 60000;  // 一次更新流程总超时
+
+// 已下载并驻留 RAM 的远端资源
+typedef struct RemoteAsset {
+  String   path;     // 请求路径,如 "/" 或 "/assets/index-x.css"
+  uint8_t* data;     // heap 缓冲(gzip 字节,可直接发出)
+  size_t   len;
+  String   mime;     // 推断出的 MIME
+  bool     gzip;     // 是否带 Content-Encoding: gzip
+} RemoteAsset;
+
+// manifest 中单个条目的描述(下载前)。buf 在下载校验通过后暂存缓冲,APPLY 时移交所有权。
+typedef struct RemoteAssetSpec {
+  String   path;
+  String   url;
+  size_t   size;
+  String   sha256;   // 可选;为空则不校验
+  bool     gzip;
+  uint8_t* buf;      // 下载后暂存,APPLY 时移交所有权
+} RemoteAssetSpec;
+
+// 更新流程状态机
+enum WebUpdateState {
+  WU_IDLE = 0,
+  WU_FETCH_MANIFEST,
+  WU_DOWNLOAD,
+  WU_APPLY,
+  WU_DONE,
+  WU_ERROR
+};
 
 const char* WIFI_SSID = "SuperWifiNo.2";
 const char* WIFI_PASSWORD = "wifimimashi8ge1";
@@ -18,7 +68,7 @@ const char* NTP_SERVER_2 = "ntp.aliyun.com";
 const long GMT_OFFSET_SECONDS = 8 * 3600;
 const int DAYLIGHT_OFFSET_SECONDS = 0;
 
-const bool RELAY_ACTIVE_LOW = true;
+const bool RELAY_ACTIVE_LOW = false;
 
 // 实测生效:AHT20 SDA=GPIO1、SCL=GPIO0(板子丝印标注为 20/21,但芯片实际映射为 0/1)。
 const uint8_t I2C_SDA_PIN = 1;
@@ -104,6 +154,24 @@ bool manualReserved = false;
 
 float currentTemperatureC = NAN;
 float currentHumidity = NAN;
+
+// ====== Web UI 远程热更新:运行期状态 ======
+String         webManifestUrl      = "";    // Preferences 键 "mfUrl";空 = 禁用
+int            webCheckIntervalMin = 60;    // 0 = 不定时轮询(开机检查仍执行)
+String         webInstalledVersion = "";   // 已应用版本号(Preferences 键 "wuiVer")
+RemoteAsset    remoteAssets[WEB_MAX_ASSETS];
+int            remoteAssetCount   = 0;
+bool           webBootChecked     = false;
+unsigned long  lastWebCheckTime   = 0;
+WebUpdateState webState           = WU_IDLE;
+int            webDlIndex         = 0;
+unsigned long  webStartedAt       = 0;
+String         webManifestBody;
+String         webRemoteVersion;
+RemoteAssetSpec webSpecs[WEB_MAX_ASSETS];
+int            webSpecCount       = 0;
+String         webLastError       = "";
+unsigned long  webLastResultTime  = 0;
 
 String minuteToTimeString(int totalMinutes) {
   int hour = (totalMinutes / 60) % 24;
@@ -345,6 +413,25 @@ void savePins() {
   preferences.end();
 }
 
+// Web UI 热更新配置(manifestUrl / 轮询间隔 / 已装版本)持久化到命名空间 "sunbox"。
+void loadWebUiConfig() {
+  preferences.begin("sunbox", true);
+  webManifestUrl      = preferences.getString("mfUrl", "");
+  webCheckIntervalMin = preferences.getInt("wuiInt", 60);
+  webInstalledVersion = preferences.getString("wuiVer", "");
+  preferences.end();
+  if (webCheckIntervalMin < 0)     webCheckIntervalMin = 0;
+  if (webCheckIntervalMin > 10080) webCheckIntervalMin = 10080;
+}
+
+void saveWebUiConfig() {
+  preferences.begin("sunbox", false);
+  preferences.putString("mfUrl", webManifestUrl);
+  preferences.putInt("wuiInt", webCheckIntervalMin);
+  preferences.putString("wuiVer", webInstalledVersion);
+  preferences.end();
+}
+
 void applyPinConfig() {
   // 先安全断开当前所有继电器引脚,再按新引脚重新初始化输出方向
   setRelay(RELAY_DAY_HEAT_PIN, false);
@@ -510,6 +597,7 @@ String buildStatusJson() {
   json += "\"relay4\":" + String(reservedRelayOn ? "true" : "false");
   json += "},";
   json += "\"rules\":" + buildRulesJson();
+  json += ",\"webui\":" + buildWebUiJson();
   json += "}";
   return json;
 }
@@ -525,8 +613,475 @@ void sendJson(int code, const String& body) {
   server.send(code, "application/json", body);
 }
 
+// ====================================================================
+// Web UI 远程热更新(HTTP + 内存,无文件系统)
+// --------------------------------------------------------------------
+// 工作流(非阻塞状态机,每次 loop 至多执行一个网络事务,避免长时间阻塞):
+//   FETCH_MANIFEST -> DOWNLOAD(逐个资源下载+校验) -> APPLY(原子替换) -> DONE
+// 版本相同则跳过;任一步失败 -> ERROR。资源仅驻 RAM,重启后重新检查。
+// ====================================================================
+
+// 由请求路径推断 MIME(规则与 tools/gen_web_assets.ps1 保持一致)。
+const char* inferAssetMime(const String& path) {
+  if (path == "/") return "text/html";
+  int dot = path.lastIndexOf('.');
+  if (dot < 0) return "application/octet-stream";
+  String ext = path.substring(dot);
+  ext.toLowerCase();
+  if (ext == ".html" || ext == ".htm") return "text/html";
+  if (ext == ".css")  return "text/css";
+  if (ext == ".js")   return "application/javascript";
+  if (ext == ".json") return "application/json";
+  if (ext == ".svg")  return "image/svg+xml";
+  if (ext == ".png")  return "image/png";
+  if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+  if (ext == ".ico")  return "image/x-icon";
+  if (ext == ".woff2") return "font/woff2";
+  if (ext == ".woff") return "font/woff";
+  return "application/octet-stream";
+}
+
+void freeRemoteAssets() {
+  for (int i = 0; i < remoteAssetCount; i++) {
+    if (remoteAssets[i].data) {
+      free(remoteAssets[i].data);
+      remoteAssets[i].data = nullptr;
+    }
+    remoteAssets[i].path = "";
+    remoteAssets[i].mime = "";
+    remoteAssets[i].len = 0;
+    remoteAssets[i].gzip = false;
+  }
+  remoteAssetCount = 0;
+}
+
+// 校验 data 的 sha256(十六进制,大小写不敏感)。expectedHex 为空则跳过。
+bool verifySha256Hex(const uint8_t* data, size_t len, const String& expectedHex) {
+  if (expectedHex.length() == 0) {
+    return true;
+  }
+  unsigned char hash[32];
+  if (mbedtls_sha256(data, len, hash, 0) != 0) {
+    return false;
+  }
+  String actual;
+  actual.reserve(64);
+  char hex[3];
+  for (int i = 0; i < 32; i++) {
+    snprintf(hex, sizeof(hex), "%02x", hash[i]);
+    actual += hex;
+  }
+  return actual.equalsIgnoreCase(expectedHex);
+}
+
+// 下载 url 到新分配的 heap 缓冲。成功时 *outBuf 由调用方负责 free()。
+// 优先用 Content-Length;缺失时按 sizeHint 上限读取直到连接结束。
+bool downloadToBuffer(const String& url, size_t sizeHint, uint8_t*& outBuf, size_t& outLen) {
+  outBuf = nullptr;
+  outLen = 0;
+  WiFiClient client;
+  HTTPClient http;
+  if (!http.begin(client, url)) {
+    return false;
+  }
+  http.setConnectTimeout(3000);
+  http.setTimeout(5000);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  int code = http.GET();
+  if (code != HTTP_CODE_OK) {
+    http.end();
+    return false;
+  }
+  int reported = http.getSize();
+  size_t want = (reported > 0) ? (size_t)reported : sizeHint;
+  if (want == 0 || want > WEB_MAX_ASSET_BYTES) {
+    http.end();
+    return false;
+  }
+  uint8_t* buf = (uint8_t*)malloc(want);
+  if (!buf) {
+    http.end();
+    return false;
+  }
+  WiFiClient* stream = http.getStreamPtr();
+  size_t got = 0;
+  unsigned long deadline = millis() + 6000;
+  while (got < want && millis() < deadline) {
+    int avail = stream->available();
+    if (avail > 0) {
+      size_t remain = want - got;
+      int n = (avail < (int)remain) ? avail : (int)remain;
+      int rd = stream->readBytes(buf + got, (size_t)n);
+      if (rd <= 0) {
+        break;
+      }
+      got += (size_t)rd;
+    } else if (!stream->connected()) {
+      break;
+    } else {
+      delay(2);
+    }
+  }
+  http.end();
+  bool ok = (reported > 0) ? (got == (size_t)reported) : (got > 0);
+  if (!ok) {
+    free(buf);
+    return false;
+  }
+  outBuf = buf;
+  outLen = got;
+  return true;
+}
+
+// 解析 manifest 的 assets 数组到 specs[]。返回条目数;version 缺失或无资产返回 -1。
+int parseManifest(const String& body, RemoteAssetSpec* specs, int maxN, String& outVersion) {
+  if (!tryReadJsonString(body, "version", outVersion)) {
+    return -1;
+  }
+  int aIdx = body.indexOf("\"assets\"");
+  if (aIdx < 0) {
+    return -1;
+  }
+  int n = 0;
+  int search = aIdx;
+  while (n < maxN) {
+    int ob = body.indexOf('{', search);
+    if (ob < 0) break;
+    int cb = body.indexOf('}', ob);
+    if (cb < 0) break;
+    int arrClose = body.indexOf(']', search);
+    if (arrClose >= 0 && ob > arrClose) break;
+    String obj = body.substring(ob, cb + 1);
+    search = cb + 1;
+    RemoteAssetSpec s;
+    if (!tryReadJsonString(obj, "path", s.path)) continue;
+    if (!tryReadJsonString(obj, "url", s.url)) continue;
+    int sz = 0;
+    if (!tryReadJsonInt(obj, "size", sz) || sz <= 0 || sz > (int)WEB_MAX_ASSET_BYTES) continue;
+    s.size = (size_t)sz;
+    String enc;
+    if (tryReadJsonString(obj, "encoding", enc)) {
+      s.gzip = (enc == "gzip");
+    } else {
+      s.gzip = true;
+    }
+    tryReadJsonString(obj, "sha256", s.sha256);  // 可选
+    specs[n++] = s;
+  }
+  return n;
+}
+
+// 触发一次更新流程(若已在进行中则忽略)。返回是否已启动。
+bool requestWebUpdate() {
+  if (webState != WU_IDLE && webState != WU_DONE && webState != WU_ERROR) {
+    return false;
+  }
+  if (webManifestUrl.length() == 0) {
+    webLastError = "manifestUrl not set";
+    webLastResultTime = millis();
+    webState = WU_ERROR;
+    return false;
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    webLastError = "wifi not connected";
+    webLastResultTime = millis();
+    webState = WU_ERROR;
+    return false;
+  }
+  webState = WU_FETCH_MANIFEST;
+  webDlIndex = 0;
+  webStartedAt = millis();
+  webLastError = "";
+  webSpecCount = 0;
+  webRemoteVersion = "";
+  return true;
+}
+
+void webUpdateFail(const String& reason) {
+  // 释放本流程中已下载但未应用的缓冲
+  for (int i = 0; i < webSpecCount; i++) {
+    if (webSpecs[i].buf) {
+      free(webSpecs[i].buf);
+      webSpecs[i].buf = nullptr;
+    }
+    webSpecs[i].path = "";
+    webSpecs[i].url = "";
+    webSpecs[i].sha256 = "";
+  }
+  webSpecCount = 0;
+  webState = WU_ERROR;
+  webLastError = reason;
+  webLastResultTime = millis();
+}
+
+// 非阻塞推进:每次调用至多执行一个网络事务。
+void tickWebUpdate() {
+  if (webState == WU_IDLE || webState == WU_DONE || webState == WU_ERROR) {
+    return;
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    webUpdateFail("wifi lost during update");
+    return;
+  }
+  if (millis() - webStartedAt > WEB_UPDATE_TIMEOUT_MS) {
+    webUpdateFail("update timeout");
+    return;
+  }
+
+  if (webState == WU_FETCH_MANIFEST) {
+    uint8_t* buf = nullptr;
+    size_t len = 0;
+    if (!downloadToBuffer(webManifestUrl, WEB_MAX_MANIFEST_BYTES, buf, len)) {
+      webUpdateFail("manifest download failed");
+      return;
+    }
+    webManifestBody = String((const char*)buf, (unsigned int)len);
+    free(buf);
+    String version;
+    int n = parseManifest(webManifestBody, webSpecs, WEB_MAX_ASSETS, version);
+    if (n <= 0) {
+      webUpdateFail("manifest parse failed");
+      return;
+    }
+    webRemoteVersion = version;
+    webSpecCount = n;
+    webDlIndex = 0;
+    // 版本相同 → 无需更新
+    if (version.length() > 0 && version == webInstalledVersion) {
+      webState = WU_DONE;
+      webLastError = "up-to-date";
+      webLastResultTime = millis();
+      webSpecCount = 0;
+      return;
+    }
+    webState = WU_DOWNLOAD;
+    return;
+  }
+
+  if (webState == WU_DOWNLOAD) {
+    if (webDlIndex >= webSpecCount) {
+      webState = WU_APPLY;
+      return;
+    }
+    RemoteAssetSpec& s = webSpecs[webDlIndex];
+    uint8_t* buf = nullptr;
+    size_t len = 0;
+    if (!downloadToBuffer(s.url, s.size, buf, len)) {
+      webUpdateFail("asset download failed: " + s.path);
+      return;
+    }
+    if (len != s.size) {
+      free(buf);
+      webUpdateFail("asset size mismatch: " + s.path);
+      return;
+    }
+    if (!verifySha256Hex(buf, len, s.sha256)) {
+      free(buf);
+      webUpdateFail("sha256 mismatch: " + s.path);
+      return;
+    }
+    s.buf = buf;  // 校验通过,移交所有权,待 APPLY 时挂入 remoteAssets
+    webDlIndex++;
+    return;
+  }
+
+  if (webState == WU_APPLY) {
+    // 全部下载+校验成功 → 原子替换 remoteAssets(失败时旧资源仍在,不致半空)
+    freeRemoteAssets();
+    for (int i = 0; i < webSpecCount; i++) {
+      remoteAssets[i].path = webSpecs[i].path;
+      remoteAssets[i].data = webSpecs[i].buf;
+      remoteAssets[i].len  = webSpecs[i].size;
+      remoteAssets[i].mime = inferAssetMime(webSpecs[i].path);
+      remoteAssets[i].gzip = webSpecs[i].gzip;
+      webSpecs[i].buf = nullptr;  // 所有权已转移到 remoteAssets
+    }
+    remoteAssetCount = webSpecCount;
+    webInstalledVersion = webRemoteVersion;
+    saveWebUiConfig();
+    webState = WU_DONE;
+    webLastError = "ok";
+    webLastResultTime = millis();
+    for (int i = 0; i < webSpecCount; i++) {
+      webSpecs[i].path = "";
+      webSpecs[i].url = "";
+      webSpecs[i].sha256 = "";
+    }
+    webSpecCount = 0;
+    return;
+  }
+}
+
+// 开机检查 + 定时轮询调度(仅在 WiFi 已连且当前空闲时触发)。
+void handleWebUpdateSchedule() {
+  if (webManifestUrl.length() == 0) return;
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (!(webState == WU_IDLE || webState == WU_DONE || webState == WU_ERROR)) return;
+
+  unsigned long now = millis();
+  if (!webBootChecked) {
+    webBootChecked = true;
+    lastWebCheckTime = now;
+    requestWebUpdate();
+    return;
+  }
+  if (webCheckIntervalMin > 0) {
+    unsigned long intervalMs = (unsigned long)webCheckIntervalMin * 60000UL;
+    if (now - lastWebCheckTime >= intervalMs) {
+      lastWebCheckTime = now;
+      requestWebUpdate();
+    }
+  }
+}
+
+String buildWebUiJson() {
+  String json = "{";
+  json += "\"enabled\":" + String(webManifestUrl.length() > 0 ? "true" : "false") + ",";
+  json += "\"manifestUrl\":\"" + jsonEscape(webManifestUrl) + "\",";
+  json += "\"installedVersion\":\"" + jsonEscape(webInstalledVersion) + "\",";
+  json += "\"remoteVersion\":\"" + jsonEscape(webRemoteVersion) + "\",";
+  json += "\"autoCheckIntervalMin\":" + String(webCheckIntervalMin) + ",";
+  json += "\"busy\":" + String((webState != WU_IDLE && webState != WU_DONE && webState != WU_ERROR) ? "true" : "false") + ",";
+  const char* stateStr = "idle";
+  switch (webState) {
+    case WU_FETCH_MANIFEST: stateStr = "fetching-manifest"; break;
+    case WU_DOWNLOAD:       stateStr = "downloading"; break;
+    case WU_APPLY:          stateStr = "applying"; break;
+    case WU_DONE:           stateStr = "done"; break;
+    case WU_ERROR:          stateStr = "error"; break;
+    default: break;
+  }
+  json += "\"state\":\"";
+  json += stateStr;
+  json += "\",";
+  json += "\"lastResult\":\"" + jsonEscape(webLastError) + "\",";
+  json += "\"assetCount\":" + String(remoteAssetCount) + ",";
+  json += "\"bootChecked\":" + String(webBootChecked ? "true" : "false");
+  json += "}";
+  return json;
+}
+
+void handleGetWebUi() {
+  sendJson(200, buildWebUiJson());
+}
+
+void handleUpdateWebUiConfig() {
+  String url;
+  int interval = webCheckIntervalMin;
+  bool hasUrl = false;
+  bool hasInt = false;
+
+  bool hasJsonBody = server.hasArg("plain") && server.arg("plain").length() > 0;
+  if (hasJsonBody) {
+    String body = server.arg("plain");
+    String tmpUrl;
+    if (tryReadJsonString(body, "manifestUrl", tmpUrl)) {
+      url = tmpUrl;
+      hasUrl = true;
+    }
+    int v = interval;
+    if (tryReadJsonInt(body, "intervalMin", v)) {
+      interval = v;
+      hasInt = true;
+    }
+  } else {
+    if (server.hasArg("manifestUrl")) {
+      url = server.arg("manifestUrl");
+      hasUrl = true;
+    }
+    if (server.hasArg("intervalMin")) {
+      interval = server.arg("intervalMin").toInt();
+      hasInt = true;
+    }
+  }
+
+  if (!hasUrl && !hasInt) {
+    sendJson(400, "{\"error\":\"provide manifestUrl and/or intervalMin\"}");
+    return;
+  }
+
+  if (hasUrl) {
+    if (url.length() > WEB_MANIFEST_URL_MAX) {
+      sendJson(400, "{\"error\":\"manifestUrl too long\"}");
+      return;
+    }
+    // 仅允许 http://;空串 = 禁用远程更新(回退到内置 UI)
+    if (url.length() > 0 && !url.startsWith("http://")) {
+      sendJson(400, "{\"error\":\"manifestUrl must start with http:// (HTTPS not supported)\"}");
+      return;
+    }
+    webManifestUrl = url;
+    webInstalledVersion = "";  // 改了 URL,强制下次重新拉取
+  }
+
+  if (hasInt) {
+    if (interval < 0 || interval > 10080) {
+      sendJson(400, "{\"error\":\"intervalMin must be 0..10080\"}");
+      return;
+    }
+    webCheckIntervalMin = interval;
+  }
+
+  saveWebUiConfig();
+  sendJson(200, String("{\"ok\":true,\"webui\":") + buildWebUiJson() + "}");
+}
+
+void handleWebUiCheck() {
+  bool started = requestWebUpdate();
+  String json = "{\"ok\":" + String(started ? "true" : "false");
+  json += ",\"webui\":" + buildWebUiJson() + "}";
+  sendJson(started ? 202 : 409, json);
+}
+
+// 发送一条远端(RAM)资源:可 gzip 也可明文。
+void serveRemoteAsset(const RemoteAsset& a) {
+  applyCorsHeaders();
+  if (a.gzip) {
+    server.sendHeader("Content-Encoding", "gzip");
+  }
+  server.sendHeader("Cache-Control", "max-age=86400");
+  server.send_P(200, a.mime.c_str(), (const char*)a.data, a.len);
+}
+
+#if WEB_UI_ENABLED
+// 发送一条预压缩资源(存于 PROGMEM),带 gzip 头与一天缓存。
+void serveAsset(const WebAsset& a) {
+  applyCorsHeaders();
+  server.sendHeader("Content-Encoding", "gzip");
+  server.sendHeader("Cache-Control", "max-age=86400");
+  server.send_P(200, a.mime, (const char*)a.data, a.len);
+}
+#endif
+
+// 按请求路径查表:远端资源优先,其次内置 PROGMEM 资源。命中即发送并返回 true。
+bool tryServeAsset(const String& uri) {
+  for (int i = 0; i < remoteAssetCount; i++) {
+    if (uri == remoteAssets[i].path) {
+      serveRemoteAsset(remoteAssets[i]);
+      return true;
+    }
+  }
+#if WEB_UI_ENABLED
+  for (size_t i = 0; i < WEB_ASSET_COUNT; i++) {
+    if (uri == WEB_ASSETS[i].path) {
+      serveAsset(WEB_ASSETS[i]);
+      return true;
+    }
+  }
+#endif
+  return false;
+}
+
 void handleRoot() {
+  // 远端热更新资源优先,其次内置 PROGMEM 资源
+  if (tryServeAsset("/")) {
+    return;
+  }
+#if WEB_UI_ENABLED
+  sendJson(404, "{\"error\":\"index.html not bundled\"}");
+#else
   sendJson(200, "{\"name\":\"SunBox\",\"message\":\"Use /api/status, /api/rules, /api/config/reset, /api/power, /api/relays, /api/pins\",\"configPostFormat\":\"JSON or form fields\"}");
+#endif
 }
 
 void handleStatus() {
@@ -812,11 +1367,18 @@ void handleNotFound() {
     server.send(204, "text/plain", "");
     return;
   }
+#if WEB_UI_ENABLED
+  // 静态资源(/assets/* 等)统一由查表分发,无需为每个带 hash 的文件名单独注册路由。
+  if (tryServeAsset(server.uri())) {
+    return;
+  }
+#endif
   sendJson(404, "{\"error\":\"not found\"}");
 }
 
 void setupWebServer() {
   server.on("/", HTTP_GET, handleRoot);
+  // 静态资源(/assets/*)由 handleNotFound 统一查表分发,无需在此单独注册。
   server.on("/api/status", HTTP_GET, handleStatus);
   server.on("/api/rules", HTTP_GET, handleGetRules);
   server.on("/api/rules", HTTP_POST, handleUpdateRules);
@@ -825,6 +1387,9 @@ void setupWebServer() {
   server.on("/api/relays", HTTP_POST, handleRelays);
   server.on("/api/pins", HTTP_GET, handleGetPins);
   server.on("/api/pins", HTTP_POST, handleUpdatePins);
+  server.on("/api/webui", HTTP_GET, handleGetWebUi);
+  server.on("/api/webui/config", HTTP_POST, handleUpdateWebUiConfig);
+  server.on("/api/webui/check", HTTP_POST, handleWebUiCheck);
   server.onNotFound(handleNotFound);
   server.begin();
   webServerStarted = true;
@@ -939,6 +1504,7 @@ void setup() {
 
   loadConfig();
   loadPins();
+  loadWebUiConfig();
   setupRelayPins();
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
   initAHT20();
@@ -951,6 +1517,8 @@ void loop() {
   handleWebServer();
   readTemperatureIfNeeded();
   logStatusIfNeeded();
+  handleWebUpdateSchedule();
+  tickWebUpdate();
 
   delay(10);
 }

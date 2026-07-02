@@ -17,6 +17,7 @@ SunBox 是一个为爬宠 / 动物饲养箱设计的嵌入式温控固件。它�
 | 📡 **远程引脚映射** | 继电器引脚可经 API 在线配置并持久化,无需重新烧录固件 |
 | 🛡️ **安全默认** | 传感器故障 / 温度不可用时加热自动关闭;NTP 未同步默认白天模式 |
 | 📊 **完整状态查询** | 一次 `/api/status` 拿到温度、湿度、继电器状态、配置、引脚映射 |
+| 🔄 **Web UI 远程热更新** | 不重烧固件即可从 HTTP 服务器拉取新版网页 UI,原子替换、内置兜底 |
 
 ---
 
@@ -55,7 +56,7 @@ arduino-cli compile --fqbn esp32:esp32:esp32c3 SunBox.ino
 arduino-cli upload -p COM3 --fqbn esp32:esp32:esp32c3 SunBox.ino
 ```
 
-**烧录前必做**:
+**烧录前必做**(完整配置清单见 [`SETUP.md`](./SETUP.md),下方仅列最关键几项):
 1. 安装依赖库:`arduino-cli lib install "Adafruit AHTX0"`
 2. 修改 `SunBox.ino` 顶部的 WiFi 凭据:
    ```cpp
@@ -110,6 +111,9 @@ curl http://192.168.31.125/api/status
 | `POST` | `/api/pins` | 配置继电器引脚映射(持久化) |
 | `POST` | `/api/power` | 总开关(`on`/`off`,关时全断并锁定) |
 | `POST` | `/api/relays` | 手动切换单个继电器(60 秒覆盖期) |
+| `GET` | `/api/webui` | 查询 Web UI 远程热更新状态 |
+| `POST` | `/api/webui/config` | 配置热更新服务器地址(`manifestUrl`)与轮询间隔 |
+| `POST` | `/api/webui/check` | 立即触发一次热更新检查 |
 
 ### 角色系统(核心概念)
 
@@ -186,14 +190,51 @@ flowchart TD
 
 ---
 
-## 📁 项目结构
+## � Web UI 远程热更新
+
+设备支持**不重烧固件**就从 HTTP 服务器拉取新版网页 UI:
+
+- 设备定期(或手动)从配置的 `manifestUrl` 拉 manifest,比对 `version`,有新版才下载 gzip 资源到 **RAM** 并原子替换内置 UI。
+- 资源仅驻内存、重启丢失(开机自动重新检查);断网时回退到编进 flash 的内置 UI。
+- 仅 HTTP,非阻塞(更新期间温控与 API 照常运行)。
+
+```bash
+# 配置热更新服务器(首次)
+curl -X POST http://192.168.31.125/api/webui/config \
+  -H "Content-Type: application/json" \
+  -d '{"manifestUrl":"http://192.168.1.50/sunbox/manifest.json","intervalMin":60}'
+
+# 立即触发检查
+curl -X POST http://192.168.31.125/api/webui/check
+
+# 查看状态(state / lastResult / installedVersion)
+curl http://192.168.31.125/api/webui
+```
+
+- 首次部署准备见 [`SETUP.md`](./SETUP.md) 的“远程热更新服务器配置”。
+- manifest 格式规范(可手写、跨项目通用)见 [`web/MANIFEST_SPEC.md`](./web/MANIFEST_SPEC.md)。
+
+---
+
+## �📁 项目结构
 
 ```
 SunBox/
-├── SunBox.ino     # 固件主程序(单文件,分区清晰)
-├── API.md         # HTTP API 完整契约文档
-├── AGENTS.md      # AI 编码助手指南与架构约定
-└── README.md      # 本文档
+├── SunBox.ino          # 固件主程序(单文件,分区清晰)
+├── web_assets.gz.h     # 内置 web 资源(自动生成,PROGMEM)
+├── SETUP.md            # 烧录前配置清单
+├── API.md              # HTTP API 完整契约文档
+├── AGENTS.md           # AI 编码助手指南与架构约定
+├── README.md           # 本文档
+├── tools/
+│   ├── gen_web_assets.ps1      # 由 web/*.gz 生成 web_assets.gz.h
+│   └── gen_web_manifest.ps1    # 生成远程热更新用的 manifest.json
+└── web/
+    ├── README.md               # web 资源打包说明
+    ├── MANIFEST_SPEC.md        # 远程热更新 manifest 格式规范(跨项目)
+    ├── manifest.json           # 远程热更新清单(自动生成)
+    ├── index.html.gz           # 预压缩前端资源
+    └── assets/                 # css/js 等压缩产物
 ```
 
 ---
@@ -206,6 +247,7 @@ SunBox/
 - **网络**:`WiFi` / `WebServer` / `Preferences`(ESP32 内置)
 - **时间同步**:NTP(`pool.ntp.org` + `ntp.aliyun.com`,GMT+8)
 - **JSON**:自实现轻量解析(无 ArduinoJson 依赖)
+- **Web UI**:gzip 预压缩(PROGMEM 内置) + 远程热更新(`HTTPClient` / `mbedtls/sha256`,纯内存、无文件系统)
 
 ---
 
