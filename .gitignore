@@ -3,7 +3,8 @@
 web_assets.gz.h
 
 # Frontend build/compression artifacts under web/.
-# Provide your own *.gz (the scripts do not compress); regenerate manifest with
-# tools/gen_web_manifest.ps1. Source .md docs are tracked, binaries are not.
+# Provide your own *.gz (the scripts do not compress). Source .md docs are tracked, binaries are not.
 web/**/*.gz
-web/manifest.json
+
+# Arduino IDE "Export Compiled Binary" output (SunBox.ino.bin for /update upload).
+build/

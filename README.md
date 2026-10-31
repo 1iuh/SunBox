@@ -17,7 +17,9 @@ SunBox 是一个为爬宠 / 动物饲养箱设计的嵌入式温控固件。它�
 | 📡 **远程引脚映射** | 继电器引脚可经 API 在线配置并持久化,无需重新烧录固件 |
 | 🛡️ **安全默认** | 传感器故障 / 温度不可用时加热自动关闭;NTP 未同步默认白天模式 |
 | 📊 **完整状态查询** | 一次 `/api/status` 拿到温度、湿度、继电器状态、配置、引脚映射 |
-| 🔄 **Web UI 远程热更新** | 不重烧固件即可从 HTTP 服务器拉取新版网页 UI,原子替换、内置兜底 |
+| 📈 **温湿度历史** | 每 10 分钟记录一次，最近 7 天全保留；更早的每天保留 0/6/12/18 点四条，存 2 年 |
+| 📶 **手机配网** | 连不上 WiFi 自动开热点 `SunBox-XXXX`,手机连上弹出配网页;换环境无需改源码重烧 |
+| ⬆️ **网页上传升级** | 浏览器打开 `/update` 上传固件(OTA,失败自动回滚)或网页 UI(存 LittleFS),无需服务器、无需 USB |
 
 ---
 
@@ -52,31 +54,28 @@ SunBox 是一个为爬宠 / 动物饲养箱设计的嵌入式温控固件。它�
 
 ```bash
 # 用 arduino-cli 编译烧录(或直接用 Arduino IDE)
-arduino-cli compile --fqbn esp32:esp32:esp32c3 SunBox.ino
-arduino-cli upload -p COM3 --fqbn esp32:esp32:esp32c3 SunBox.ino
+arduino-cli compile --fqbn "esp32:esp32:esp32c3:PartitionScheme=min_spiffs,CDCOnBoot=cdc" SunBox.ino
+arduino-cli upload -p COM3 --fqbn "esp32:esp32:esp32c3:PartitionScheme=min_spiffs,CDCOnBoot=cdc" SunBox.ino
 ```
 
 **烧录前必做**(完整配置清单见 [`SETUP.md`](./SETUP.md),下方仅列最关键几项):
 1. 安装依赖库:`arduino-cli lib install "Adafruit AHTX0"`
-2. 修改 `SunBox.ino` 顶部的 WiFi 凭据:
-   ```cpp
-   const char* WIFI_SSID = "你的WiFi名";
-   const char* WIFI_PASSWORD = "你的WiFi密码";
-   ```
+2. **分区表**由项目里的 `partitions.csv` 决定(两个 1.75MB OTA 分区 + 384KB 文件系统,存网页与历史记录),IDE 菜单不用管。首次必须用 USB 烧录。
 3. **启用 USB CDC**(ESP32-C3 原生 USB 板必须):
    - Arduino IDE:`Tools → USB CDC On Boot → Enabled`
    - 否则串口监视器收不到任何输出
 4. 串口监视器波特率:**115200**
 
-### 2. 连接并验证
+### 2. 配网
 
-烧录后,串口会输出设备获取到的 IP:
+设备没有 WiFi 凭据时会开热点 **`SunBox-XXXX`**(密码 `sunbox123`)。手机连上后会弹出配网页(没弹出就打开 `http://192.168.4.1/wifi`),选网络、填密码即可。连上后页面和串口都会显示设备 IP:
 
 ```
 WiFi connected.
 IP address: 192.168.31.125
-HTTP API server started.
 ```
+
+换环境后连不上旧网络,60 秒后热点会自动出现,重新配一次即可。
 
 ### 3. 查询状态
 
@@ -111,9 +110,16 @@ curl http://192.168.31.125/api/status
 | `POST` | `/api/pins` | 配置继电器引脚映射(持久化) |
 | `POST` | `/api/power` | 总开关(`on`/`off`,关时全断并锁定) |
 | `POST` | `/api/relays` | 手动切换单个继电器(60 秒覆盖期) |
-| `GET` | `/api/webui` | 查询 Web UI 远程热更新状态 |
-| `POST` | `/api/webui/config` | 配置热更新服务器地址(`manifestUrl`)与轮询间隔 |
-| `POST` | `/api/webui/check` | 立即触发一次热更新检查 |
+| `GET` | `/wifi` | 配网页(热点模式下自动弹出) |
+| `GET` / `POST` | `/api/wifi` | 查询 WiFi 状态 / 保存新凭据并重连 |
+| `GET` | `/api/wifi/scan` | 扫描附近网络 |
+| `GET` | `/update` | 固件 / 网页上传页 |
+| `GET` / `POST` | `/api/firmware` | 查询固件版本 / 上传固件(multipart,成功后自动重启) |
+| `GET` | `/api/webui` | 查询网页来源(上传 / 内置)与已存文件 |
+| `POST` | `/api/webui/begin` → `upload` → `commit` | 上传网页 UI(暂存后整体替换) |
+| `POST` | `/api/webui/reset` | 删除已上传网页,回退内置 UI |
+| `GET` | `/api/history` | 温湿度历史(最近 7 天每 10 分钟 + 更早每天 4 条) |
+| `POST` | `/api/history/clear` | 清空历史记录 |
 
 ### 角色系统(核心概念)
 
@@ -190,49 +196,37 @@ flowchart TD
 
 ---
 
-## � Web UI 远程热更新
+## ⬆️ 网页上传升级
 
-设备支持**不重烧固件**就从 HTTP 服务器拉取新版网页 UI:
+首次用 USB 烧录后,之后的升级都在浏览器里完成。打开 `http://<设备IP>/update`:
 
-- 设备定期(或手动)从配置的 `manifestUrl` 拉 manifest,比对 `version`,有新版才下载 gzip 资源到 **RAM** 并原子替换内置 UI。
-- 资源仅驻内存、重启丢失(开机自动重新检查);断网时回退到编进 flash 的内置 UI。
-- 仅 HTTP,非阻塞(更新期间温控与 API 照常运行)。
+- **固件**:上传 Arduino IDE `导出已编译的二进制文件` 得到的 `SunBox.ino.bin`。设备写入空闲 OTA 分区、校验通过后自动重启。新固件 5 分钟内连不上 WiFi 或启动崩溃会**自动回滚**到旧固件。
+- **网页 UI**:选择 `web/` 文件夹(只传 `*.gz`)。文件先写入暂存目录,全部成功才整体替换;已上传的网页优先于固件内置网页,可一键恢复内置版本。存于 LittleFS,断电不丢。
 
 ```bash
-# 配置热更新服务器(首次)
-curl -X POST http://192.168.31.125/api/webui/config \
-  -H "Content-Type: application/json" \
-  -d '{"manifestUrl":"http://192.168.1.50/sunbox/manifest.json","intervalMin":60}'
-
-# 立即触发检查
-curl -X POST http://192.168.31.125/api/webui/check
-
-# 查看状态(state / lastResult / installedVersion)
-curl http://192.168.31.125/api/webui
+# 也可以用 curl 上传固件
+curl -F "firmware=@build/esp32.esp32.esp32c3/SunBox.ino.bin" http://192.168.31.125/api/firmware
 ```
 
-- 首次部署准备见 [`SETUP.md`](./SETUP.md) 的“远程热更新服务器配置”。
-- manifest 格式规范(可手写、跨项目通用)见 [`web/MANIFEST_SPEC.md`](./web/MANIFEST_SPEC.md)。
+> 上传期间温控照常执行(每收到一块数据都会检查一次温度)。上传接口没有密码,仅在可信局域网内使用。
 
 ---
 
-## �📁 项目结构
+## 📁 项目结构
 
 ```
 SunBox/
 ├── SunBox.ino          # 固件主程序(单文件,分区清晰)
+├── partitions.csv      # Flash 分区表(2×1.75MB OTA + 384KB LittleFS)
 ├── web_assets.gz.h     # 内置 web 资源(自动生成,PROGMEM)
-├── SETUP.md            # 烧录前配置清单
+├── SETUP.md            # 烧录 / 配网 / 升级清单
 ├── API.md              # HTTP API 完整契约文档
 ├── AGENTS.md           # AI 编码助手指南与架构约定
 ├── README.md           # 本文档
 ├── tools/
-│   ├── gen_web_assets.ps1      # 由 web/*.gz 生成 web_assets.gz.h
-│   └── gen_web_manifest.ps1    # 生成远程热更新用的 manifest.json
+│   └── gen_web_assets.ps1      # 由 web/*.gz 生成 web_assets.gz.h
 └── web/
-    ├── README.md               # web 资源打包说明
-    ├── MANIFEST_SPEC.md        # 远程热更新 manifest 格式规范(跨项目)
-    ├── manifest.json           # 远程热更新清单(自动生成)
+    ├── README.md               # web 资源打包 / 上传说明
     ├── index.html.gz           # 预压缩前端资源
     └── assets/                 # css/js 等压缩产物
 ```
@@ -244,10 +238,11 @@ SunBox/
 - **平台**:ESP32-C3(Arduino 框架)
 - **语言**:C++(Arduino 风格)
 - **传感器库**:`Adafruit AHTX0`
-- **网络**:`WiFi` / `WebServer` / `Preferences`(ESP32 内置)
+- **网络**:`WiFi` / `WebServer` / `DNSServer`(配网强制门户) / `Preferences`(ESP32 内置)
 - **时间同步**:NTP(`pool.ntp.org` + `ntp.aliyun.com`,GMT+8)
 - **JSON**:自实现轻量解析(无 ArduinoJson 依赖)
-- **Web UI**:gzip 预压缩(PROGMEM 内置) + 远程热更新(`HTTPClient` / `mbedtls/sha256`,纯内存、无文件系统)
+- **升级**:`Update`(OTA + 回滚,自定义 `partitions.csv`) / `LittleFS`(上传的网页 UI、温湿度历史)
+- **Web UI**:gzip 预压缩(PROGMEM 内置),可经 `/update` 上传覆盖
 
 ---
 

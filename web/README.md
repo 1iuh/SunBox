@@ -3,6 +3,9 @@
 本目录存放 **已经 gzip 压缩好**的静态资源。固件不会在这里做压缩,直接把字节编进
 flash(PROGMEM),请求时按 `Content-Encoding: gzip` 原样发出。
 
+前端源码在独立仓库 `SunBoxApp`(Vue 3 + Vite)。在那边运行 `npm run export:firmware`,
+会构建并把 `dist/**/*.gz` 复制到这里(先删掉这里旧的 `*.gz`)。
+
 ## 放什么
 
 脚本**递归扫描** `web/` 下所有 `*.gz`,自动映射为请求路径(`web/` 为根,去掉 `.gz`)。
@@ -41,29 +44,14 @@ powershell tools/gen_web_assets.ps1
 - 头文件存在 → `WEB_UI_ENABLED=1`,`/` 返回 HTML 页面,`/assets/*` 按路径分发对应资源。
 - 头文件不存在 → `WEB_UI_ENABLED=0`,`/` 回退为旧的 JSON 说明,固件照常编译运行。
 
-## 远程热更新(可选)
+## 不重烧固件更新网页(网页上传)
 
-除了把资源编进固件,设备还支持**运行时从 HTTP 拉取新 UI**(不改固件、无需文件系统)。
-流程见 `API.md` 的 *Web UI Remote Update* 节。简述:
+除了编进固件,也可以在浏览器里直接上传本目录,覆盖内置 UI(存 LittleFS,断电不丢):
 
-1. 把 `web/`(含所有 `*.gz`)托管到任一 HTTP 服务器,例如 `http://192.168.1.50/sunbox/`。
-2. 生成清单 `manifest.json`(含每个 `.gz` 的 path / 绝对 url / size / sha256 / encoding):
+1. 打开 `http://<设备IP>/update`。
+2. 在“网页 UI”一栏选择本 `web/` 文件夹,点“上传网页”。页面只上传其中的 `*.gz`,
+   路径映射与 `gen_web_assets.ps1` 相同(`web/` 为根,去掉 `.gz`,`index.html` → `/`)。
+3. 全部上传成功后才整体替换;中途失败时原网页保持不变。“恢复固件内置网页”可删除已上传的版本。
 
-   > **格式规范见 [`MANIFEST_SPEC.md`](./MANIFEST_SPEC.md)**——可手写或用任意工具生成,不强制走 ps1 脚本。
-
-   ```powershell
-   powershell tools/gen_web_manifest.ps1 -BaseUrl http://192.168.1.50/sunbox
-   ```
-
-   把生成的 `web/manifest.json` 一并放到服务器上。
-
-3. 配置设备并触发检查:
-
-   ```
-   POST /api/webui/config   {"manifestUrl":"http://192.168.1.50/sunbox/manifest.json","intervalMin":60}
-   POST /api/webui/check    # 立即拉取;GET /api/webui 看 state/lastResult
-   ```
-
-> 设备按 manifest 的 `version` 判断是否更新;下载到 **RAM**,重启后丢失(开机/轮询自动重新检查)。
-> 资源路径映射与 `gen_web_assets.ps1` 完全一致(同一 `Get-UrlPath`),改了 hash 文件名无需改任何代码。
-> `gen_web_manifest.ps1` 是纯 ASCII(避免 PowerShell 5.1 的 GBK 乱码问题)。
+> 设备需要用项目里的 `partitions.csv` 经 USB 烧录过一次(提供 384KB LittleFS,与温湿度历史共用)。
+> 上传过程中新旧两份网页会同时存在,网页总大小建议控制在 150KB 以内。接口细节见 `API.md` 的 *Web UI upload sequence* 节。

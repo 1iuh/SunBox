@@ -43,6 +43,7 @@ function Get-MimeType($fileName) {
     if ($noGz -match '\.css$')   { return "text/css" }
     if ($noGz -match '\.js$')    { return "application/javascript" }
     if ($noGz -match '\.json$')  { return "application/json" }
+    if ($noGz -match '\.webmanifest$') { return "application/manifest+json" }
     if ($noGz -match '\.svg$')   { return "image/svg+xml" }
     if ($noGz -match '\.png$')   { return "image/png" }
     if ($noGz -match '\.jpg$')   { return "image/jpeg" }

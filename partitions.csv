@@ -1,0 +1,11 @@
+# SunBox partition table (4MB flash). Arduino uses this file automatically
+# because it sits next to SunBox.ino, regardless of the Partition Scheme menu.
+# Two 1.75MB OTA app slots + 384KB LittleFS (uploaded web UI + history).
+# Changing this table requires a USB flash; OTA cannot change it.
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     0x9000,   0x5000,
+otadata,  data, ota,     0xe000,   0x2000,
+app0,     app,  ota_0,   0x10000,  0x1C0000,
+app1,     app,  ota_1,   0x1D0000, 0x1C0000,
+spiffs,   data, spiffs,  0x390000, 0x60000,
+coredump, data, coredump,0x3F0000, 0x10000,

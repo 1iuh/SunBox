@@ -1,12 +1,21 @@
 #include <WiFi.h>
-#include <WiFiClient.h>
-#include <HTTPClient.h>
 #include <WebServer.h>
+#include <DNSServer.h>
 #include <Preferences.h>
+#include <Update.h>
+#include <LittleFS.h>
 #include <Wire.h>
 #include <Adafruit_AHTX0.h>
 #include <time.h>
-#include <mbedtls/sha256.h>
+#include <esp_ota_ops.h>
+#include <vector>
+
+// 固件版本号:发布新固件前手动修改,经 /api/status、/api/firmware 与 /update 页面显示。
+const char* FIRMWARE_VERSION = "1.1.0";
+
+// verifyRollbackLater 是 Arduino 核心(C 文件)里的弱符号,覆盖时必须是 C 链接。
+// 声明须放在所有函数定义之前:之后 Arduino 自动生成的同名原型会继承 C 链接。
+extern "C" bool verifyRollbackLater();
 
 // 预压缩的 Web 前端资源(gzip)。由 tools/gen_web_assets.ps1 从 web/*.gz 生成。
 // 头文件不存在时 WEB_UI_ENABLED=0,/ 仍返回 JSON 说明,保持向后兼容。
@@ -17,49 +26,50 @@
   #define WEB_UI_ENABLED 0
 #endif
 
-// ====== Web UI 远程热更新(HTTP + 内存,无文件系统) ======
-// 识别到远端有新版本后,按 manifest 从指定 URL 拉取 gzip 资源到 RAM,
-// 替换内置 UI 提供服务。资源仅驻内存,重启后丢失,故每次开机/轮询重新检查。
-const int    WEB_MAX_ASSETS        = 12;      // 单次最多拉取的资源条目
-const size_t WEB_MAX_ASSET_BYTES   = 100000;  // 单个文件上限(字节)
-const size_t WEB_MAX_MANIFEST_BYTES = 8000;   // manifest 体积上限
-const int    WEB_MANIFEST_URL_MAX  = 200;     // manifestUrl 最大长度
-const unsigned long WEB_UPDATE_TIMEOUT_MS = 60000;  // 一次更新流程总超时
+// ====== 网页 UI 上传(LittleFS,分区见 partitions.csv) ======
+// 上传的文件先写入暂存目录,提交时整体替换正式目录,避免半更新;服务时优先于内置 UI。
+const char* WEB_FS_DIR = "/www";
+const char* WEB_FS_STAGING_DIR = "/www.new";
+const char* WEB_FS_OLD_DIR = "/www.old";
+const int WEB_UPLOAD_PATH_MAX = 96;
 
-// 已下载并驻留 RAM 的远端资源
-typedef struct RemoteAsset {
-  String   path;     // 请求路径,如 "/" 或 "/assets/index-x.css"
-  uint8_t* data;     // heap 缓冲(gzip 字节,可直接发出)
-  size_t   len;
-  String   mime;     // 推断出的 MIME
-  bool     gzip;     // 是否带 Content-Encoding: gzip
-} RemoteAsset;
+// ====== 固件上传 OTA ======
+const unsigned long FW_REBOOT_DELAY_MS = 1500;      // 写入成功后延迟重启(让 HTTP 响应发出)
+const unsigned long OTA_VERIFY_TIMEOUT_MS = 300000; // 新固件 5 分钟内连不上 WiFi → 回滚
 
-// manifest 中单个条目的描述(下载前)。buf 在下载校验通过后暂存缓冲,APPLY 时移交所有权。
-typedef struct RemoteAssetSpec {
-  String   path;
-  String   url;
-  size_t   size;
-  String   sha256;   // 可选;为空则不校验
-  bool     gzip;
-  uint8_t* buf;      // 下载后暂存,APPLY 时移交所有权
-} RemoteAssetSpec;
+// ====== 温湿度历史记录(LittleFS) ======
+// 每 10 分钟写一条(区间内各次采样的平均值)。最近 7 天全部保留;
+// 每天 00/06/12/18 点各归档一条,保留 2 年。NTP 未同步或传感器无读数时不记录。
+const char* HISTORY_DIR = "/hist";
+const char* HISTORY_RECENT_FILE = "/hist/recent.bin";
+const char* HISTORY_ARCHIVE_FILE = "/hist/archive.bin";
+const char* HISTORY_TMP_FILE = "/hist/tmp.bin";
+const unsigned long HISTORY_SAMPLE_INTERVAL_MS = 10000; // 区间内采样间隔(用于求平均)
+const uint32_t HISTORY_INTERVAL_SEC = 600;               // 记录间隔 10 分钟
+const uint32_t HISTORY_RECENT_SEC = 7UL * 86400;         // 详细记录保留 7 天
+const size_t HISTORY_RECENT_MAX = 1008;                  // 7 天 × 144 条
+const size_t HISTORY_ARCHIVE_MAX = 2920;                 // 2 年 × 每天 4 条
+const size_t HISTORY_ARCHIVE_SLACK = 120;                // 归档超出这么多条才压缩(约 30 天一次)
+const uint32_t HISTORY_ARCHIVE_HOUR_STEP = 6;            // 归档时段:00/06/12/18 点
+const time_t TIME_VALID_AFTER = 1700000000;              // 早于此时间视为 NTP 未同步
 
-// 更新流程状态机
-enum WebUpdateState {
-  WU_IDLE = 0,
-  WU_FETCH_MANIFEST,
-  WU_DOWNLOAD,
-  WU_APPLY,
-  WU_DONE,
-  WU_ERROR
-};
-
-const char* WIFI_SSID = "SuperWifiNo.2";
-const char* WIFI_PASSWORD = "wifimimashi8ge1";
+// WiFi 凭据运行时存于 Preferences(键 "wSsid"/"wPass"),经配网热点或 POST /api/wifi 配置。
+// 这里只是 NVS 为空时的出厂默认值;留空 → 首次开机直接进入配网热点。
+const char* DEFAULT_WIFI_SSID = "";
+const char* DEFAULT_WIFI_PASSWORD = "";
 
 const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000;
 const unsigned long WIFI_RETRY_INTERVAL_MS = 3000;
+
+// 配网热点:连不上 WiFi 时自动开启,手机连上后弹出配网页(强制门户)。
+const char* AP_SSID_PREFIX = "SunBox-";             // 实际 SSID = 前缀 + MAC 后 4 位
+const char* AP_PASSWORD = "sunbox123";              // 固定密码(WPA2 要求 ≥ 8 位)
+const unsigned long WIFI_AP_FALLBACK_MS = 60000;    // STA 连续断开多久后开启热点
+const unsigned long WIFI_AP_RETRY_INTERVAL_MS = 30000; // 热点开启期间 STA 重试间隔(重试会干扰热点)
+const unsigned long WIFI_AP_CLIENT_PAUSE_MAX_MS = 300000; // 有手机连热点时暂停 STA 重试的上限
+const unsigned long WIFI_AP_LINGER_MS = 60000;     // STA 连上后热点再保留多久(让配网页显示新 IP)
+const unsigned long WIFI_SCAN_CACHE_MS = 30000;     // 扫描结果缓存时长
+const byte DNS_PORT = 53;
 const unsigned long TEMPERATURE_SAMPLE_INTERVAL_MS = 1000;
 const unsigned long STATUS_LOG_INTERVAL_MS = 5000;
 
@@ -120,6 +130,7 @@ const ControlConfig DEFAULT_CONFIG = {
 
 Preferences preferences;
 WebServer server(80);
+DNSServer dnsServer;
 Adafruit_AHTX0 aht;
 
 ControlConfig config = DEFAULT_CONFIG;
@@ -155,23 +166,50 @@ bool manualReserved = false;
 float currentTemperatureC = NAN;
 float currentHumidity = NAN;
 
-// ====== Web UI 远程热更新:运行期状态 ======
-String         webManifestUrl      = "";    // Preferences 键 "mfUrl";空 = 禁用
-int            webCheckIntervalMin = 60;    // 0 = 不定时轮询(开机检查仍执行)
-String         webInstalledVersion = "";   // 已应用版本号(Preferences 键 "wuiVer")
-RemoteAsset    remoteAssets[WEB_MAX_ASSETS];
-int            remoteAssetCount   = 0;
-bool           webBootChecked     = false;
-unsigned long  lastWebCheckTime   = 0;
-WebUpdateState webState           = WU_IDLE;
-int            webDlIndex         = 0;
-unsigned long  webStartedAt       = 0;
-String         webManifestBody;
-String         webRemoteVersion;
-RemoteAssetSpec webSpecs[WEB_MAX_ASSETS];
-int            webSpecCount       = 0;
-String         webLastError       = "";
-unsigned long  webLastResultTime  = 0;
+// ====== WiFi / 配网热点:运行期状态 ======
+String        wifiSsid           = "";    // Preferences 键 "wSsid";空 = 未配置
+String        wifiPassword       = "";    // Preferences 键 "wPass"
+bool          wifiWasConnected   = false;
+unsigned long wifiDownSince      = 0;     // STA 最近一次进入断开状态的时间(开机为 0)
+bool          wifiReconnectRequested = false; // POST /api/wifi 后由 loop 立即重连
+bool          apActive           = false;
+String        apSsid             = "";
+unsigned long apStopAt           = 0;     // 非 0 → 到时关闭热点
+String        wifiLastError      = "";    // 最近一次连接失败原因
+unsigned long wifiScanDoneTime   = 0;
+String        wifiScanJson       = "[]";
+
+// ====== 固件 / 网页上传:运行期状态 ======
+bool          otaPendingVerify   = false; // 本次是 OTA 后首次启动,尚未确认健康
+String        fwLastResult       = "";    // 最近一次固件上传/确认的结果
+String        fwUploadError      = "";    // 当前固件上传请求的错误(空 = 成功)
+bool          fwUploadStarted    = false; // 本次请求是否收到了 multipart 文件(否则不能访问 server.upload())
+unsigned long fwRebootAt         = 0;     // 非 0 → 到时重启
+bool          fsReady            = false; // LittleFS 是否挂载成功
+File          webUploadFile;
+String        webUploadPath      = "";
+String        webUploadError     = "";    // 当前网页文件上传请求的错误(空 = 成功)
+bool          webUploadStarted   = false;
+
+// ---- 温湿度历史 ----
+// 文件内容是 HistoryRecord 的定长数组,只追加;超出上限时保留末尾 N 条重写。
+struct __attribute__((packed)) HistoryRecord {
+  uint32_t ts;        // UTC 秒,区间结束时刻(10 分钟整点)
+  int16_t tempCenti;  // 温度 ×100
+  uint16_t humCenti;  // 湿度 ×100
+  uint8_t relays;     // bit0 白天加热 bit1 夜间加热 bit2 UVB bit3 继电器4(区间内开过即置位);bit7 写入时为白天模式
+  uint8_t reserved;
+};
+unsigned long lastHistorySampleTime = 0;
+uint32_t      historySlot          = 0;   // 当前累积区间编号(UTC 秒 / 600),0 = 尚未开始
+float         historyTempSum       = 0;
+float         historyHumSum        = 0;
+uint16_t      historySampleCount   = 0;
+uint8_t       historyRelayBits     = 0;
+uint32_t      historyLastArchiveKey = 0;  // 最近一次归档的时段编号,避免同一时段重复归档
+size_t        historyRecentCount   = 0;   // recent.bin 中的记录条数
+size_t        historyArchiveCount  = 0;   // archive.bin 中的记录条数
+size_t        webUploadBytes     = 0;
 
 String minuteToTimeString(int totalMinutes) {
   int hour = (totalMinutes / 60) % 24;
@@ -235,13 +273,28 @@ bool tryReadJsonString(const String& body, const char* key, String& value) {
     return false;
   }
 
-  int endQuote = body.indexOf('"', startQuote + 1);
-  if (endQuote < 0) {
-    return false;
+  // 逐字符读取到未转义的结束引号,处理 \" \\ \/ 转义(WiFi 密码等可能含引号)
+  String result;
+  for (int i = startQuote + 1; i < (int)body.length(); i++) {
+    char c = body.charAt(i);
+    if (c == '"') {
+      value = result;
+      return true;
+    }
+    if (c == '\\' && i + 1 < (int)body.length()) {
+      char next = body.charAt(++i);
+      if (next == 'n') {
+        result += '\n';
+      } else if (next == 't') {
+        result += '\t';
+      } else {
+        result += next;
+      }
+      continue;
+    }
+    result += c;
   }
-
-  value = body.substring(startQuote + 1, endQuote);
-  return true;
+  return false;
 }
 
 bool tryReadJsonFloat(const String& body, const char* key, float& value) {
@@ -413,22 +466,18 @@ void savePins() {
   preferences.end();
 }
 
-// Web UI 热更新配置(manifestUrl / 轮询间隔 / 已装版本)持久化到命名空间 "sunbox"。
-void loadWebUiConfig() {
+// WiFi 凭据持久化(键 "wSsid"/"wPass")。NVS 为空时回退到源码中的出厂默认值。
+void loadWifiConfig() {
   preferences.begin("sunbox", true);
-  webManifestUrl      = preferences.getString("mfUrl", "");
-  webCheckIntervalMin = preferences.getInt("wuiInt", 60);
-  webInstalledVersion = preferences.getString("wuiVer", "");
+  wifiSsid     = preferences.getString("wSsid", DEFAULT_WIFI_SSID);
+  wifiPassword = preferences.getString("wPass", DEFAULT_WIFI_PASSWORD);
   preferences.end();
-  if (webCheckIntervalMin < 0)     webCheckIntervalMin = 0;
-  if (webCheckIntervalMin > 10080) webCheckIntervalMin = 10080;
 }
 
-void saveWebUiConfig() {
+void saveWifiConfig() {
   preferences.begin("sunbox", false);
-  preferences.putString("mfUrl", webManifestUrl);
-  preferences.putInt("wuiInt", webCheckIntervalMin);
-  preferences.putString("wuiVer", webInstalledVersion);
+  preferences.putString("wSsid", wifiSsid);
+  preferences.putString("wPass", wifiPassword);
   preferences.end();
 }
 
@@ -574,6 +623,7 @@ String buildRulesJson() {
 
 String buildStatusJson() {
   String json = "{";
+  json += "\"firmwareVersion\":\"" + jsonEscape(FIRMWARE_VERSION) + "\",";
   json += "\"mode\":\"" + String(currentIsDayMode ? "day" : "night") + "\",";
   json += "\"temperatureC\":" + floatJsonValue(currentTemperatureC) + ",";
   json += "\"humidity\":" + floatJsonValue(currentHumidity) + ",";
@@ -598,6 +648,9 @@ String buildStatusJson() {
   json += "},";
   json += "\"rules\":" + buildRulesJson();
   json += ",\"webui\":" + buildWebUiJson();
+  json += ",\"firmware\":" + buildFirmwareJson();
+  json += ",\"wifi\":" + buildWifiJson();
+  json += ",\"history\":" + buildHistoryJson();
   json += "}";
   return json;
 }
@@ -614,11 +667,12 @@ void sendJson(int code, const String& body) {
 }
 
 // ====================================================================
-// Web UI 远程热更新(HTTP + 内存,无文件系统)
+// 固件 / 网页 UI 上传(浏览器经 /update 页面或 API 手动上传,无需服务器)
 // --------------------------------------------------------------------
-// 工作流(非阻塞状态机,每次 loop 至多执行一个网络事务,避免长时间阻塞):
-//   FETCH_MANIFEST -> DOWNLOAD(逐个资源下载+校验) -> APPLY(原子替换) -> DONE
-// 版本相同则跳过;任一步失败 -> ERROR。资源仅驻 RAM,重启后重新检查。
+// 上传请求在 server.handleClient() 内同步处理,传输期间 loop() 暂停,
+// 因此上传回调每收到一块数据都调用 readTemperatureIfNeeded(),保证温控不中断。
+//   固件:POST /api/firmware → 流式写入空闲 OTA 分区 → 校验通过后重启
+//   网页:begin(清空暂存)→ 逐个 upload → commit(整体替换)/ reset(回退内置 UI)
 // ====================================================================
 
 // 由请求路径推断 MIME(规则与 tools/gen_web_assets.ps1 保持一致)。
@@ -632,6 +686,7 @@ const char* inferAssetMime(const String& path) {
   if (ext == ".css")  return "text/css";
   if (ext == ".js")   return "application/javascript";
   if (ext == ".json") return "application/json";
+  if (ext == ".webmanifest") return "application/manifest+json";
   if (ext == ".svg")  return "image/svg+xml";
   if (ext == ".png")  return "image/png";
   if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
@@ -641,323 +696,240 @@ const char* inferAssetMime(const String& path) {
   return "application/octet-stream";
 }
 
-void freeRemoteAssets() {
-  for (int i = 0; i < remoteAssetCount; i++) {
-    if (remoteAssets[i].data) {
-      free(remoteAssets[i].data);
-      remoteAssets[i].data = nullptr;
-    }
-    remoteAssets[i].path = "";
-    remoteAssets[i].mime = "";
-    remoteAssets[i].len = 0;
-    remoteAssets[i].gzip = false;
-  }
-  remoteAssetCount = 0;
+// 上传页:固件与网页 UI 都从这里上传。内置于固件,网页 UI 损坏时也能用。
+const char UPDATE_PAGE_HTML[] PROGMEM = R"rawliteral(<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SunBox 更新</title>
+<style>body{font-family:sans-serif;max-width:480px;margin:24px auto;padding:0 16px;color:#222}
+h3{margin-top:28px}input,button{width:100%;box-sizing:border-box;padding:10px;margin:6px 0;font-size:15px}
+button{background:#d97706;border:0;color:#fff;border-radius:6px}button.alt{background:#6b7280}
+.box{padding:10px;background:#f3f4f6;border-radius:6px;white-space:pre-line;font-size:14px}
+progress{width:100%}</style></head>
+<body><h2>SunBox 更新</h2>
+<div class="box" id="info">读取中...</div>
+<h3>固件(.bin)</h3>
+<input type="file" id="fw" accept=".bin">
+<button onclick="upFw()">上传固件并重启</button>
+<progress id="fwp" value="0" max="100"></progress>
+<div class="box" id="fws">选择编译产物 SunBox.ino.bin</div>
+<h3>网页 UI(选择 web 文件夹)</h3>
+<input type="file" id="web" webkitdirectory multiple>
+<button onclick="upWeb()">上传网页</button>
+<button class="alt" onclick="resetWeb()">恢复固件内置网页</button>
+<div class="box" id="ws">只上传文件夹内的 *.gz 文件,路径规则同 gen_web_assets.ps1</div>
+<script>
+function $(i){return document.getElementById(i)}
+function j(r){return r.json()}
+function info(){Promise.all([fetch('/api/firmware').then(j),fetch('/api/webui').then(j)]).then(function(a){
+var f=a[0],w=a[1];$('info').textContent='固件版本: '+f.version+'(编译于 '+f.buildTime+')'+(f.pendingVerify?'\n新固件待确认(连上 WiFi 后自动确认)':'')+(f.lastResult?'\n上次结果: '+f.lastResult:'')
++'\n网页来源: '+({uploaded:'已上传',builtin:'固件内置',none:'无'}[w.source]||w.source)+',存储 '+w.fsUsedBytes+'/'+w.fsTotalBytes+' 字节'}).catch(function(){$('info').textContent='无法读取状态'})}
+function upFw(){var f=$('fw').files[0];if(!f){$('fws').textContent='请先选择 .bin 文件';return}
+var fd=new FormData();fd.append('firmware',f,f.name);var x=new XMLHttpRequest();x.open('POST','/api/firmware');
+x.upload.onprogress=function(e){if(e.lengthComputable)$('fwp').value=e.loaded*100/e.total};
+x.onload=function(){var d={};try{d=JSON.parse(x.responseText)}catch(e){}
+if(x.status==200){$('fws').textContent='写入成功,设备重启中...';setTimeout(wait,5000)}else{$('fws').textContent='失败: '+(d.error||x.status)}};
+x.onerror=function(){$('fws').textContent='上传中断'};$('fws').textContent='上传中,请勿断电...';x.send(fd)}
+function wait(){fetch('/api/firmware').then(j).then(function(){$('fws').textContent='设备已重启';info()}).catch(function(){setTimeout(wait,2000)})}
+function post(u){return fetch(u,{method:'POST'}).then(function(r){return r.json().then(function(d){if(!r.ok)throw new Error(d.error||r.status);return d})})}
+function upWeb(){var fs=[].slice.call($('web').files).filter(function(f){return /\.gz$/i.test(f.name)});
+if(!fs.length){$('ws').textContent='所选文件夹里没有 .gz 文件';return}
+var i=0;post('/api/webui/begin').then(function next(){
+if(i>=fs.length)return post('/api/webui/commit').then(function(){$('ws').textContent='网页已更新,共 '+fs.length+' 个文件,刷新页面生效';info()});
+var f=fs[i++],p=f.webkitRelativePath.split('/').slice(1).join('/');$('ws').textContent='上传 '+i+'/'+fs.length+': '+p;
+var fd=new FormData();fd.append('file',f,f.name);
+return fetch('/api/webui/upload?path='+encodeURIComponent('/'+p),{method:'POST',body:fd}).then(function(r){return r.json().then(function(d){if(!r.ok)throw new Error(p+': '+(d.error||r.status))})}).then(next)
+}).catch(function(e){$('ws').textContent='失败: '+e.message+'(原网页保持不变)'})}
+function resetWeb(){post('/api/webui/reset').then(function(){$('ws').textContent='已恢复固件内置网页';info()}).catch(function(e){$('ws').textContent='失败: '+e.message})}
+info();
+</script></body></html>)rawliteral";
+
+void handleUpdatePage() {
+  server.send_P(200, "text/html; charset=utf-8", UPDATE_PAGE_HTML);
 }
 
-// 校验 data 的 sha256(十六进制,大小写不敏感)。expectedHex 为空则跳过。
-bool verifySha256Hex(const uint8_t* data, size_t len, const String& expectedHex) {
-  if (expectedHex.length() == 0) {
+// ---------------- 固件上传 ----------------
+
+String buildFirmwareJson() {
+  String json = "{";
+  json += "\"version\":\"" + jsonEscape(FIRMWARE_VERSION) + "\",";
+  json += "\"buildTime\":\"" + String(__DATE__ " " __TIME__) + "\",";
+  json += "\"maxSizeBytes\":" + String((unsigned long)ESP.getFreeSketchSpace()) + ",";
+  json += "\"pendingVerify\":" + String(otaPendingVerify ? "true" : "false") + ",";
+  json += "\"lastResult\":\"" + jsonEscape(fwLastResult) + "\"";
+  json += "}";
+  return json;
+}
+
+void handleGetFirmware() {
+  sendJson(200, buildFirmwareJson());
+}
+
+// multipart 数据回调:边收边写 OTA 分区。镜像格式/芯片型号由 Update 与 ESP-IDF 校验。
+void handleFirmwareUploadData() {
+  HTTPUpload& upload = server.upload();
+  if (upload.status == UPLOAD_FILE_START) {
+    fwUploadStarted = true;
+    fwUploadError = "";
+    Serial.println("Firmware upload started: " + upload.filename);
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
+      fwUploadError = String("ota begin failed: ") + Update.errorString();
+    }
+  } else if (upload.status == UPLOAD_FILE_WRITE) {
+    if (fwUploadError.length() == 0 &&
+        Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+      fwUploadError = String("write failed: ") + Update.errorString();
+      Update.abort();
+    }
+    readTemperatureIfNeeded();
+  } else if (upload.status == UPLOAD_FILE_END) {
+    if (fwUploadError.length() == 0) {
+      // end(true):大小未知,以实际收到的字节为准;会校验镜像并切换启动分区
+      if (upload.totalSize == 0) {
+        fwUploadError = "empty file";
+        Update.abort();
+      } else if (!Update.end(true)) {
+        fwUploadError = String("image verify failed: ") + Update.errorString();
+      }
+    }
+  } else if (upload.status == UPLOAD_FILE_ABORTED) {
+    if (Update.isRunning()) {
+      Update.abort();
+    }
+    fwUploadError = "upload aborted";
+  }
+}
+
+void handleFirmwareUploadDone() {
+  if (!fwUploadStarted) {
+    fwUploadError = "missing multipart file field";
+  }
+  fwUploadStarted = false;
+  if (fwUploadError.length() > 0) {
+    fwLastResult = fwUploadError;
+    Serial.println("Firmware upload failed: " + fwUploadError);
+    sendJson(400, "{\"ok\":false,\"error\":\"" + jsonEscape(fwUploadError) + "\"}");
+    return;
+  }
+  fwLastResult = "installed, rebooting";
+  fwRebootAt = millis() + FW_REBOOT_DELAY_MS;
+  Serial.println("Firmware written and verified, rebooting...");
+  sendJson(200, "{\"ok\":true,\"message\":\"firmware installed, rebooting\"}");
+}
+
+// 固件写入成功后,由 loop 延迟重启(让 HTTP 响应先发出)。
+void handleScheduledReboot() {
+  if (fwRebootAt != 0 && (long)(millis() - fwRebootAt) >= 0) {
+    ESP.restart();
+  }
+}
+
+// ---------------- 网页 UI 上传(LittleFS) ----------------
+
+// 递归删除目录(不存在视为成功)。先收集条目再删除,避免边遍历边修改。
+bool removeDirRecursive(const String& dir) {
+  File root = LittleFS.open(dir);
+  if (!root) {
     return true;
   }
-  unsigned char hash[32];
-  if (mbedtls_sha256(data, len, hash, 0) != 0) {
-    return false;
+  if (!root.isDirectory()) {
+    root.close();
+    return LittleFS.remove(dir);
   }
-  String actual;
-  actual.reserve(64);
-  char hex[3];
-  for (int i = 0; i < 32; i++) {
-    snprintf(hex, sizeof(hex), "%02x", hash[i]);
-    actual += hex;
+  std::vector<String> files;
+  std::vector<String> dirs;
+  File entry = root.openNextFile();
+  while (entry) {
+    if (entry.isDirectory()) {
+      dirs.push_back(String(entry.path()));
+    } else {
+      files.push_back(String(entry.path()));
+    }
+    entry.close();
+    entry = root.openNextFile();
   }
-  return actual.equalsIgnoreCase(expectedHex);
+  root.close();
+  for (const String& f : files) {
+    LittleFS.remove(f);
+  }
+  for (const String& d : dirs) {
+    removeDirRecursive(d);
+  }
+  return LittleFS.rmdir(dir);
 }
 
-// 下载 url 到新分配的 heap 缓冲。成功时 *outBuf 由调用方负责 free()。
-// 优先用 Content-Length;缺失时按 sizeHint 上限读取直到连接结束。
-bool downloadToBuffer(const String& url, size_t sizeHint, uint8_t*& outBuf, size_t& outLen) {
-  outBuf = nullptr;
-  outLen = 0;
-  WiFiClient client;
-  HTTPClient http;
-  if (!http.begin(client, url)) {
+// 为 path 逐级创建父目录。
+void ensureParentDirs(const String& path) {
+  int slash = path.indexOf('/', 1);
+  while (slash > 0) {
+    String dir = path.substring(0, slash);
+    if (!LittleFS.exists(dir)) {
+      LittleFS.mkdir(dir);
+    }
+    slash = path.indexOf('/', slash + 1);
+  }
+}
+
+// 上传路径白名单:以 / 开头,仅字母数字与 . _ - /,不含 .. 与 //。
+bool isSafeUploadPath(const String& path) {
+  if (path.length() < 2 || path.length() > WEB_UPLOAD_PATH_MAX || path.charAt(0) != '/') {
     return false;
   }
-  http.setConnectTimeout(3000);
-  http.setTimeout(5000);
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  int code = http.GET();
-  if (code != HTTP_CODE_OK) {
-    http.end();
+  if (path.indexOf("..") >= 0 || path.indexOf("//") >= 0 || path.endsWith("/")) {
     return false;
   }
-  int reported = http.getSize();
-  size_t want = (reported > 0) ? (size_t)reported : sizeHint;
-  if (want == 0 || want > WEB_MAX_ASSET_BYTES) {
-    http.end();
-    return false;
-  }
-  uint8_t* buf = (uint8_t*)malloc(want);
-  if (!buf) {
-    http.end();
-    return false;
-  }
-  WiFiClient* stream = http.getStreamPtr();
-  size_t got = 0;
-  unsigned long deadline = millis() + 6000;
-  while (got < want && millis() < deadline) {
-    int avail = stream->available();
-    if (avail > 0) {
-      size_t remain = want - got;
-      int n = (avail < (int)remain) ? avail : (int)remain;
-      int rd = stream->readBytes(buf + got, (size_t)n);
-      if (rd <= 0) {
-        break;
-      }
-      got += (size_t)rd;
-    } else if (!stream->connected()) {
-      break;
-    } else {
-      delay(2);
+  for (size_t i = 0; i < path.length(); i++) {
+    char c = path.charAt(i);
+    bool ok = isalnum((unsigned char)c) || c == '.' || c == '_' || c == '-' || c == '/';
+    if (!ok) {
+      return false;
     }
   }
-  http.end();
-  bool ok = (reported > 0) ? (got == (size_t)reported) : (got > 0);
-  if (!ok) {
-    free(buf);
-    return false;
-  }
-  outBuf = buf;
-  outLen = got;
   return true;
 }
 
-// 解析 manifest 的 assets 数组到 specs[]。返回条目数;version 缺失或无资产返回 -1。
-int parseManifest(const String& body, RemoteAssetSpec* specs, int maxN, String& outVersion) {
-  if (!tryReadJsonString(body, "version", outVersion)) {
-    return -1;
+bool hasIndexHtml(const String& dir) {
+  return LittleFS.exists(dir + "/index.html.gz") || LittleFS.exists(dir + "/index.html");
+}
+
+bool uploadedWebActive() {
+  return fsReady && hasIndexHtml(WEB_FS_DIR);
+}
+
+// 列出目录下的文件(递归),path 相对于 baseLen 截取后输出。
+void appendFileListJson(const String& dir, size_t baseLen, String& json, int& count) {
+  File root = LittleFS.open(dir);
+  if (!root || !root.isDirectory()) {
+    return;
   }
-  int aIdx = body.indexOf("\"assets\"");
-  if (aIdx < 0) {
-    return -1;
-  }
-  int n = 0;
-  int search = aIdx;
-  while (n < maxN) {
-    int ob = body.indexOf('{', search);
-    if (ob < 0) break;
-    int cb = body.indexOf('}', ob);
-    if (cb < 0) break;
-    int arrClose = body.indexOf(']', search);
-    if (arrClose >= 0 && ob > arrClose) break;
-    String obj = body.substring(ob, cb + 1);
-    search = cb + 1;
-    RemoteAssetSpec s;
-    if (!tryReadJsonString(obj, "path", s.path)) continue;
-    if (!tryReadJsonString(obj, "url", s.url)) continue;
-    int sz = 0;
-    if (!tryReadJsonInt(obj, "size", sz) || sz <= 0 || sz > (int)WEB_MAX_ASSET_BYTES) continue;
-    s.size = (size_t)sz;
-    String enc;
-    if (tryReadJsonString(obj, "encoding", enc)) {
-      s.gzip = (enc == "gzip");
+  File entry = root.openNextFile();
+  while (entry) {
+    String p = String(entry.path());
+    if (entry.isDirectory()) {
+      entry.close();
+      appendFileListJson(p, baseLen, json, count);
     } else {
-      s.gzip = true;
+      if (count++ > 0) json += ",";
+      json += "{\"path\":\"" + jsonEscape(p.substring(baseLen)) + "\",\"size\":" + String((unsigned long)entry.size()) + "}";
+      entry.close();
     }
-    tryReadJsonString(obj, "sha256", s.sha256);  // 可选
-    specs[n++] = s;
+    entry = root.openNextFile();
   }
-  return n;
-}
-
-// 触发一次更新流程(若已在进行中则忽略)。返回是否已启动。
-bool requestWebUpdate() {
-  if (webState != WU_IDLE && webState != WU_DONE && webState != WU_ERROR) {
-    return false;
-  }
-  if (webManifestUrl.length() == 0) {
-    webLastError = "manifestUrl not set";
-    webLastResultTime = millis();
-    webState = WU_ERROR;
-    return false;
-  }
-  if (WiFi.status() != WL_CONNECTED) {
-    webLastError = "wifi not connected";
-    webLastResultTime = millis();
-    webState = WU_ERROR;
-    return false;
-  }
-  webState = WU_FETCH_MANIFEST;
-  webDlIndex = 0;
-  webStartedAt = millis();
-  webLastError = "";
-  webSpecCount = 0;
-  webRemoteVersion = "";
-  return true;
-}
-
-void webUpdateFail(const String& reason) {
-  // 释放本流程中已下载但未应用的缓冲
-  for (int i = 0; i < webSpecCount; i++) {
-    if (webSpecs[i].buf) {
-      free(webSpecs[i].buf);
-      webSpecs[i].buf = nullptr;
-    }
-    webSpecs[i].path = "";
-    webSpecs[i].url = "";
-    webSpecs[i].sha256 = "";
-  }
-  webSpecCount = 0;
-  webState = WU_ERROR;
-  webLastError = reason;
-  webLastResultTime = millis();
-}
-
-// 非阻塞推进:每次调用至多执行一个网络事务。
-void tickWebUpdate() {
-  if (webState == WU_IDLE || webState == WU_DONE || webState == WU_ERROR) {
-    return;
-  }
-  if (WiFi.status() != WL_CONNECTED) {
-    webUpdateFail("wifi lost during update");
-    return;
-  }
-  if (millis() - webStartedAt > WEB_UPDATE_TIMEOUT_MS) {
-    webUpdateFail("update timeout");
-    return;
-  }
-
-  if (webState == WU_FETCH_MANIFEST) {
-    uint8_t* buf = nullptr;
-    size_t len = 0;
-    if (!downloadToBuffer(webManifestUrl, WEB_MAX_MANIFEST_BYTES, buf, len)) {
-      webUpdateFail("manifest download failed");
-      return;
-    }
-    webManifestBody = String((const char*)buf, (unsigned int)len);
-    free(buf);
-    String version;
-    int n = parseManifest(webManifestBody, webSpecs, WEB_MAX_ASSETS, version);
-    if (n <= 0) {
-      webUpdateFail("manifest parse failed");
-      return;
-    }
-    webRemoteVersion = version;
-    webSpecCount = n;
-    webDlIndex = 0;
-    // 版本相同 → 无需更新
-    if (version.length() > 0 && version == webInstalledVersion) {
-      webState = WU_DONE;
-      webLastError = "up-to-date";
-      webLastResultTime = millis();
-      webSpecCount = 0;
-      return;
-    }
-    webState = WU_DOWNLOAD;
-    return;
-  }
-
-  if (webState == WU_DOWNLOAD) {
-    if (webDlIndex >= webSpecCount) {
-      webState = WU_APPLY;
-      return;
-    }
-    RemoteAssetSpec& s = webSpecs[webDlIndex];
-    uint8_t* buf = nullptr;
-    size_t len = 0;
-    if (!downloadToBuffer(s.url, s.size, buf, len)) {
-      webUpdateFail("asset download failed: " + s.path);
-      return;
-    }
-    if (len != s.size) {
-      free(buf);
-      webUpdateFail("asset size mismatch: " + s.path);
-      return;
-    }
-    if (!verifySha256Hex(buf, len, s.sha256)) {
-      free(buf);
-      webUpdateFail("sha256 mismatch: " + s.path);
-      return;
-    }
-    s.buf = buf;  // 校验通过,移交所有权,待 APPLY 时挂入 remoteAssets
-    webDlIndex++;
-    return;
-  }
-
-  if (webState == WU_APPLY) {
-    // 全部下载+校验成功 → 原子替换 remoteAssets(失败时旧资源仍在,不致半空)
-    freeRemoteAssets();
-    for (int i = 0; i < webSpecCount; i++) {
-      remoteAssets[i].path = webSpecs[i].path;
-      remoteAssets[i].data = webSpecs[i].buf;
-      remoteAssets[i].len  = webSpecs[i].size;
-      remoteAssets[i].mime = inferAssetMime(webSpecs[i].path);
-      remoteAssets[i].gzip = webSpecs[i].gzip;
-      webSpecs[i].buf = nullptr;  // 所有权已转移到 remoteAssets
-    }
-    remoteAssetCount = webSpecCount;
-    webInstalledVersion = webRemoteVersion;
-    saveWebUiConfig();
-    webState = WU_DONE;
-    webLastError = "ok";
-    webLastResultTime = millis();
-    for (int i = 0; i < webSpecCount; i++) {
-      webSpecs[i].path = "";
-      webSpecs[i].url = "";
-      webSpecs[i].sha256 = "";
-    }
-    webSpecCount = 0;
-    return;
-  }
-}
-
-// 开机检查 + 定时轮询调度(仅在 WiFi 已连且当前空闲时触发)。
-void handleWebUpdateSchedule() {
-  if (webManifestUrl.length() == 0) return;
-  if (WiFi.status() != WL_CONNECTED) return;
-  if (!(webState == WU_IDLE || webState == WU_DONE || webState == WU_ERROR)) return;
-
-  unsigned long now = millis();
-  if (!webBootChecked) {
-    webBootChecked = true;
-    lastWebCheckTime = now;
-    requestWebUpdate();
-    return;
-  }
-  if (webCheckIntervalMin > 0) {
-    unsigned long intervalMs = (unsigned long)webCheckIntervalMin * 60000UL;
-    if (now - lastWebCheckTime >= intervalMs) {
-      lastWebCheckTime = now;
-      requestWebUpdate();
-    }
-  }
+  root.close();
 }
 
 String buildWebUiJson() {
+  String source = uploadedWebActive() ? "uploaded" : (WEB_UI_ENABLED ? "builtin" : "none");
   String json = "{";
-  json += "\"enabled\":" + String(webManifestUrl.length() > 0 ? "true" : "false") + ",";
-  json += "\"manifestUrl\":\"" + jsonEscape(webManifestUrl) + "\",";
-  json += "\"installedVersion\":\"" + jsonEscape(webInstalledVersion) + "\",";
-  json += "\"remoteVersion\":\"" + jsonEscape(webRemoteVersion) + "\",";
-  json += "\"autoCheckIntervalMin\":" + String(webCheckIntervalMin) + ",";
-  json += "\"busy\":" + String((webState != WU_IDLE && webState != WU_DONE && webState != WU_ERROR) ? "true" : "false") + ",";
-  const char* stateStr = "idle";
-  switch (webState) {
-    case WU_FETCH_MANIFEST: stateStr = "fetching-manifest"; break;
-    case WU_DOWNLOAD:       stateStr = "downloading"; break;
-    case WU_APPLY:          stateStr = "applying"; break;
-    case WU_DONE:           stateStr = "done"; break;
-    case WU_ERROR:          stateStr = "error"; break;
-    default: break;
+  json += "\"source\":\"" + source + "\",";
+  json += "\"fsReady\":" + String(fsReady ? "true" : "false") + ",";
+  json += "\"fsTotalBytes\":" + String(fsReady ? (unsigned long)LittleFS.totalBytes() : 0UL) + ",";
+  json += "\"fsUsedBytes\":" + String(fsReady ? (unsigned long)LittleFS.usedBytes() : 0UL) + ",";
+  json += "\"files\":[";
+  int count = 0;
+  if (fsReady) {
+    appendFileListJson(WEB_FS_DIR, strlen(WEB_FS_DIR), json, count);
   }
-  json += "\"state\":\"";
-  json += stateStr;
-  json += "\",";
-  json += "\"lastResult\":\"" + jsonEscape(webLastError) + "\",";
-  json += "\"assetCount\":" + String(remoteAssetCount) + ",";
-  json += "\"bootChecked\":" + String(webBootChecked ? "true" : "false");
-  json += "}";
+  json += "]}";
   return json;
 }
 
@@ -965,101 +937,460 @@ void handleGetWebUi() {
   sendJson(200, buildWebUiJson());
 }
 
-void handleUpdateWebUiConfig() {
-  String url;
-  int interval = webCheckIntervalMin;
-  bool hasUrl = false;
-  bool hasInt = false;
+bool requireFs() {
+  if (!fsReady) {
+    sendJson(503, "{\"error\":\"filesystem not available (flash over USB with partitions.csv)\"}");
+    return false;
+  }
+  return true;
+}
 
-  bool hasJsonBody = server.hasArg("plain") && server.arg("plain").length() > 0;
-  if (hasJsonBody) {
-    String body = server.arg("plain");
-    String tmpUrl;
-    if (tryReadJsonString(body, "manifestUrl", tmpUrl)) {
-      url = tmpUrl;
-      hasUrl = true;
+// 开始一次网页上传:清空暂存目录。
+void handleWebUiBegin() {
+  if (!requireFs()) return;
+  removeDirRecursive(WEB_FS_STAGING_DIR);
+  LittleFS.mkdir(WEB_FS_STAGING_DIR);
+  sendJson(200, "{\"ok\":true}");
+}
+
+// multipart 数据回调:把文件写入暂存目录。目标路径取查询参数 path(如 /assets/x.js.gz)。
+void handleWebUiUploadData() {
+  HTTPUpload& upload = server.upload();
+  if (upload.status == UPLOAD_FILE_START) {
+    webUploadStarted = true;
+    webUploadError = "";
+    webUploadBytes = 0;
+    webUploadPath = server.hasArg("path") ? server.arg("path") : ("/" + upload.filename);
+    if (!fsReady) {
+      webUploadError = "filesystem not available";
+    } else if (!isSafeUploadPath(webUploadPath)) {
+      webUploadError = "invalid path";
+    } else if (!LittleFS.exists(WEB_FS_STAGING_DIR)) {
+      webUploadError = "call POST /api/webui/begin first";
+    } else {
+      String full = String(WEB_FS_STAGING_DIR) + webUploadPath;
+      ensureParentDirs(full);
+      webUploadFile = LittleFS.open(full, "w");
+      if (!webUploadFile) {
+        webUploadError = "open failed";
+      }
     }
-    int v = interval;
-    if (tryReadJsonInt(body, "intervalMin", v)) {
-      interval = v;
-      hasInt = true;
+  } else if (upload.status == UPLOAD_FILE_WRITE) {
+    if (webUploadError.length() == 0) {
+      if (webUploadFile.write(upload.buf, upload.currentSize) != upload.currentSize) {
+        webUploadError = "write failed (storage full?)";
+      }
+      webUploadBytes += upload.currentSize;
     }
-  } else {
-    if (server.hasArg("manifestUrl")) {
-      url = server.arg("manifestUrl");
-      hasUrl = true;
+    readTemperatureIfNeeded();
+  } else if (upload.status == UPLOAD_FILE_END || upload.status == UPLOAD_FILE_ABORTED) {
+    if (webUploadFile) {
+      webUploadFile.close();
     }
-    if (server.hasArg("intervalMin")) {
-      interval = server.arg("intervalMin").toInt();
-      hasInt = true;
+    if (upload.status == UPLOAD_FILE_ABORTED) {
+      webUploadError = "upload aborted";
+    }
+    if (webUploadError.length() > 0 && fsReady && isSafeUploadPath(webUploadPath)) {
+      LittleFS.remove(String(WEB_FS_STAGING_DIR) + webUploadPath);
     }
   }
+}
 
-  if (!hasUrl && !hasInt) {
-    sendJson(400, "{\"error\":\"provide manifestUrl and/or intervalMin\"}");
+void handleWebUiUploadDone() {
+  if (!webUploadStarted) {
+    webUploadError = "missing multipart file field";
+  }
+  webUploadStarted = false;
+  if (webUploadError.length() > 0) {
+    sendJson(400, "{\"ok\":false,\"error\":\"" + jsonEscape(webUploadError) + "\"}");
     return;
   }
+  sendJson(200, "{\"ok\":true,\"path\":\"" + jsonEscape(webUploadPath) + "\",\"size\":" + String((unsigned long)webUploadBytes) + "}");
+}
 
-  if (hasUrl) {
-    if (url.length() > WEB_MANIFEST_URL_MAX) {
-      sendJson(400, "{\"error\":\"manifestUrl too long\"}");
-      return;
-    }
-    // 仅允许 http://;空串 = 禁用远程更新(回退到内置 UI)
-    if (url.length() > 0 && !url.startsWith("http://")) {
-      sendJson(400, "{\"error\":\"manifestUrl must start with http:// (HTTPS not supported)\"}");
-      return;
-    }
-    webManifestUrl = url;
-    webInstalledVersion = "";  // 改了 URL,强制下次重新拉取
+// 提交:暂存目录整体替换正式目录。暂存必须包含 index.html(.gz)。
+void handleWebUiCommit() {
+  if (!requireFs()) return;
+  if (!hasIndexHtml(WEB_FS_STAGING_DIR)) {
+    sendJson(400, "{\"error\":\"staging has no /index.html(.gz), upload it first\"}");
+    return;
   }
-
-  if (hasInt) {
-    if (interval < 0 || interval > 10080) {
-      sendJson(400, "{\"error\":\"intervalMin must be 0..10080\"}");
-      return;
-    }
-    webCheckIntervalMin = interval;
+  removeDirRecursive(WEB_FS_OLD_DIR);
+  bool hadCurrent = LittleFS.exists(WEB_FS_DIR);
+  if (hadCurrent && !LittleFS.rename(WEB_FS_DIR, WEB_FS_OLD_DIR)) {
+    sendJson(500, "{\"error\":\"failed to move current web ui\"}");
+    return;
   }
-
-  saveWebUiConfig();
+  if (!LittleFS.rename(WEB_FS_STAGING_DIR, WEB_FS_DIR)) {
+    if (hadCurrent) {
+      LittleFS.rename(WEB_FS_OLD_DIR, WEB_FS_DIR);  // 还原
+    }
+    sendJson(500, "{\"error\":\"failed to activate uploaded web ui\"}");
+    return;
+  }
+  removeDirRecursive(WEB_FS_OLD_DIR);
   sendJson(200, String("{\"ok\":true,\"webui\":") + buildWebUiJson() + "}");
 }
 
-void handleWebUiCheck() {
-  bool started = requestWebUpdate();
-  String json = "{\"ok\":" + String(started ? "true" : "false");
-  json += ",\"webui\":" + buildWebUiJson() + "}";
-  sendJson(started ? 202 : 409, json);
+// 删除已上传的网页,回退到固件内置 UI。
+void handleWebUiReset() {
+  if (!requireFs()) return;
+  removeDirRecursive(WEB_FS_DIR);
+  removeDirRecursive(WEB_FS_STAGING_DIR);
+  removeDirRecursive(WEB_FS_OLD_DIR);
+  sendJson(200, String("{\"ok\":true,\"webui\":") + buildWebUiJson() + "}");
 }
 
-// 发送一条远端(RAM)资源:可 gzip 也可明文。
-void serveRemoteAsset(const RemoteAsset& a) {
+void initFileSystem() {
+  // 分区不存在(未按 partitions.csv 烧录)时挂载失败,网页上传与历史记录不可用,其余功能照常
+  fsReady = LittleFS.begin(true);
+  if (!fsReady) {
+    Serial.println("LittleFS mount failed, web ui upload disabled.");
+    return;
+  }
+  // 上次提交中途断电:正式目录缺失但旧目录还在 → 还原
+  if (!LittleFS.exists(WEB_FS_DIR) && LittleFS.exists(WEB_FS_OLD_DIR)) {
+    LittleFS.rename(WEB_FS_OLD_DIR, WEB_FS_DIR);
+  }
+}
+
+// ====================================================================
+// 温湿度历史记录
+// --------------------------------------------------------------------
+// loop 每 10 秒累加一次当前读数;跨过 10 分钟整点时把区间平均值追加到 recent.bin,
+// 若该记录落在 00/06/12/18 点的那个小时内且本时段尚未归档,再追加到 archive.bin。
+// 文件只追加,超出上限时保留末尾 N 条写入临时文件再原子替换(断电不丢旧数据)。
+// ====================================================================
+
+bool timeIsValid() {
+  return time(nullptr) >= TIME_VALID_AFTER;
+}
+
+size_t historyFileCount(const char* path) {
+  if (!LittleFS.exists(path)) {
+    return 0;
+  }
+  File f = LittleFS.open(path, "r");
+  if (!f) {
+    return 0;
+  }
+  size_t n = f.size() / sizeof(HistoryRecord);
+  f.close();
+  return n;
+}
+
+bool historyReadLast(const char* path, HistoryRecord& r) {
+  if (!LittleFS.exists(path)) {
+    return false;
+  }
+  File f = LittleFS.open(path, "r");
+  if (!f) {
+    return false;
+  }
+  size_t n = f.size() / sizeof(HistoryRecord);
+  bool ok = n > 0 && f.seek((n - 1) * sizeof(HistoryRecord)) &&
+            f.read((uint8_t*)&r, sizeof(r)) == sizeof(r);
+  f.close();
+  return ok;
+}
+
+bool historyAppend(const char* path, const HistoryRecord& r) {
+  File f = LittleFS.open(path, "a");
+  if (!f) {
+    return false;
+  }
+  bool ok = f.write((const uint8_t*)&r, sizeof(r)) == sizeof(r);
+  f.close();
+  return ok;
+}
+
+// 只保留文件末尾 keep 条完整记录(同时丢掉断电留下的半条)。
+bool historyCompactFile(const char* path, size_t keep) {
+  File src = LittleFS.open(path, "r");
+  if (!src) {
+    return false;
+  }
+  size_t total = src.size() / sizeof(HistoryRecord);
+  size_t skip = total > keep ? total - keep : 0;
+  File dst = LittleFS.open(HISTORY_TMP_FILE, "w");
+  if (!dst) {
+    src.close();
+    return false;
+  }
+  bool ok = src.seek(skip * sizeof(HistoryRecord));
+  size_t remaining = (total - skip) * sizeof(HistoryRecord);
+  uint8_t buf[sizeof(HistoryRecord) * 32];
+  while (ok && remaining > 0) {
+    size_t want = remaining < sizeof(buf) ? remaining : sizeof(buf);
+    size_t n = src.read(buf, want);
+    ok = n == want && dst.write(buf, n) == n;
+    remaining -= n;
+  }
+  src.close();
+  dst.close();
+  if (!ok) {
+    LittleFS.remove(HISTORY_TMP_FILE);
+    return false;
+  }
+  return LittleFS.rename(HISTORY_TMP_FILE, path);
+}
+
+// 归档时段编号:本地时间落在 00/06/12/18 点那个小时内时返回 (本地日 × 4 + 时段 + 1),否则 0。
+// 直接用编译期时区偏移计算,开机读取旧记录时(尚未 configTime)也能得到一致结果。
+uint32_t historyArchiveKey(uint32_t ts) {
+  uint32_t local = ts + GMT_OFFSET_SECONDS + DAYLIGHT_OFFSET_SECONDS;
+  uint32_t hour = (local % 86400) / 3600;
+  if (hour % HISTORY_ARCHIVE_HOUR_STEP != 0) {
+    return 0;
+  }
+  return (local / 86400) * (24 / HISTORY_ARCHIVE_HOUR_STEP) + hour / HISTORY_ARCHIVE_HOUR_STEP + 1;
+}
+
+void initHistory() {
+  if (!fsReady) {
+    return;
+  }
+  if (!LittleFS.exists(HISTORY_DIR)) {
+    LittleFS.mkdir(HISTORY_DIR);
+  }
+  if (LittleFS.exists(HISTORY_TMP_FILE)) {
+    LittleFS.remove(HISTORY_TMP_FILE);
+  }
+  // 写入中途断电可能留下半条记录:截掉,保证之后追加仍按记录对齐
+  const char* files[] = {HISTORY_RECENT_FILE, HISTORY_ARCHIVE_FILE};
+  for (const char* path : files) {
+    if (!LittleFS.exists(path)) {
+      continue;
+    }
+    File f = LittleFS.open(path, "r");
+    bool misaligned = f && f.size() % sizeof(HistoryRecord) != 0;
+    f.close();
+    if (misaligned) {
+      historyCompactFile(path, SIZE_MAX);
+    }
+  }
+  historyRecentCount = historyFileCount(HISTORY_RECENT_FILE);
+  historyArchiveCount = historyFileCount(HISTORY_ARCHIVE_FILE);
+  HistoryRecord last;
+  if (historyReadLast(HISTORY_ARCHIVE_FILE, last)) {
+    historyLastArchiveKey = historyArchiveKey(last.ts);
+  }
+  Serial.println("History: " + String((unsigned long)historyRecentCount) + " recent, " +
+                 String((unsigned long)historyArchiveCount) + " archived.");
+}
+
+void writeHistoryRecord(uint32_t ts) {
+  HistoryRecord r;
+  r.ts = ts;
+  r.tempCenti = (int16_t)lroundf(historyTempSum / historySampleCount * 100.0f);
+  r.humCenti = (uint16_t)lroundf(constrain(historyHumSum / historySampleCount, 0.0f, 100.0f) * 100.0f);
+  r.relays = historyRelayBits | (currentIsDayMode ? 0x80 : 0);
+  r.reserved = 0;
+
+  if (historyAppend(HISTORY_RECENT_FILE, r)) {
+    historyRecentCount++;
+    if (historyRecentCount >= HISTORY_RECENT_MAX * 2 && historyCompactFile(HISTORY_RECENT_FILE, HISTORY_RECENT_MAX)) {
+      historyRecentCount = HISTORY_RECENT_MAX;
+    }
+  }
+
+  uint32_t key = historyArchiveKey(ts);
+  if (key != 0 && key != historyLastArchiveKey && historyAppend(HISTORY_ARCHIVE_FILE, r)) {
+    historyLastArchiveKey = key;
+    historyArchiveCount++;
+    if (historyArchiveCount >= HISTORY_ARCHIVE_MAX + HISTORY_ARCHIVE_SLACK &&
+        historyCompactFile(HISTORY_ARCHIVE_FILE, HISTORY_ARCHIVE_MAX)) {
+      historyArchiveCount = HISTORY_ARCHIVE_MAX;
+    }
+  }
+}
+
+void recordHistoryIfNeeded() {
+  unsigned long nowMs = millis();
+  if (nowMs - lastHistorySampleTime < HISTORY_SAMPLE_INTERVAL_MS) {
+    return;
+  }
+  lastHistorySampleTime = nowMs;
+  if (!fsReady) {
+    return;
+  }
+  time_t now = time(nullptr);
+  if (now < TIME_VALID_AFTER) {
+    return;  // NTP 未同步:没有可信时间戳,不记录
+  }
+
+  uint32_t slot = (uint32_t)now / HISTORY_INTERVAL_SEC;
+  if (slot != historySlot) {
+    // 跨过 10 分钟整点。只在区间连续时写入;时间跳变或长时间未采样(如上传阻塞)则丢弃
+    if (slot == historySlot + 1 && historySampleCount > 0) {
+      writeHistoryRecord(slot * HISTORY_INTERVAL_SEC);
+    }
+    historySlot = slot;
+    historyTempSum = 0;
+    historyHumSum = 0;
+    historySampleCount = 0;
+    historyRelayBits = 0;
+  }
+
+  if (!isnan(currentTemperatureC) && !isnan(currentHumidity)) {
+    historyTempSum += currentTemperatureC;
+    historyHumSum += currentHumidity;
+    historySampleCount++;
+  }
+  historyRelayBits |= (dayHeatingOn ? 0x01 : 0) | (nightHeatingOn ? 0x02 : 0) |
+                      (uvbOn ? 0x04 : 0) | (reservedRelayOn ? 0x08 : 0);
+}
+
+String buildHistoryJson() {
+  String json = "{";
+  json += "\"recording\":" + String(fsReady && timeIsValid() ? "true" : "false") + ",";
+  json += "\"recentCount\":" + String((unsigned long)historyRecentCount) + ",";
+  json += "\"archiveCount\":" + String((unsigned long)historyArchiveCount);
+  json += "}";
+  return json;
+}
+
+// 逐条输出 [ts,温度,湿度,继电器位] 到 chunk,满 1KB 即发送一块。
+// newer=true 输出 ts > cutoff 的记录,否则输出 ts <= cutoff 的记录。
+void streamHistoryRecords(const char* path, uint32_t cutoff, bool newer, String& chunk) {
+  if (!LittleFS.exists(path)) {
+    return;
+  }
+  File f = LittleFS.open(path, "r");
+  if (!f) {
+    return;
+  }
+  bool first = true;
+  HistoryRecord buf[32];
+  char row[64];
+  size_t n;
+  while ((n = f.read((uint8_t*)buf, sizeof(buf)) / sizeof(HistoryRecord)) > 0) {
+    for (size_t i = 0; i < n; i++) {
+      const HistoryRecord& r = buf[i];
+      if (newer ? r.ts <= cutoff : r.ts > cutoff) {
+        continue;
+      }
+      snprintf(row, sizeof(row), "%s[%lu,%.2f,%.2f,%u]", first ? "" : ",", (unsigned long)r.ts,
+               r.tempCenti / 100.0f, r.humCenti / 100.0f, (unsigned)r.relays);
+      chunk += row;
+      first = false;
+    }
+    if (chunk.length() >= 1024) {
+      server.sendContent(chunk);
+      chunk = "";
+      readTemperatureIfNeeded();
+    }
+  }
+  f.close();
+}
+
+// 数据最多约 3000 条(约 80KB JSON),不能整体拼成 String,改用分块传输流式输出。
+void handleGetHistory() {
+  if (!requireFs()) {
+    return;
+  }
+  String part = server.hasArg("part") ? server.arg("part") : String("all");
+  bool wantRecent = part == "all" || part == "recent";
+  bool wantArchive = part == "all" || part == "archive";
+  if (!wantRecent && !wantArchive) {
+    sendJson(400, "{\"error\":\"part must be recent, archive or all\"}");
+    return;
+  }
+
+  // 以当前时间为准划分“最近 7 天”;时间未同步时退而以最后一条记录的时间为准
+  bool synced = timeIsValid();
+  uint32_t ref = synced ? (uint32_t)time(nullptr) : 0;
+  HistoryRecord last;
+  if (!synced && historyReadLast(HISTORY_RECENT_FILE, last)) {
+    ref = last.ts;
+  }
+  uint32_t cutoff = ref > HISTORY_RECENT_SEC ? ref - HISTORY_RECENT_SEC : 0;
+
   applyCorsHeaders();
-  if (a.gzip) {
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "application/json", "");
+  String chunk = "{\"timeSynced\":" + String(synced ? "true" : "false") +
+                 ",\"intervalSec\":" + String(HISTORY_INTERVAL_SEC) +
+                 ",\"fields\":[\"ts\",\"temperatureC\",\"humidity\",\"relays\"]";
+  if (wantRecent) {
+    chunk += ",\"recent\":[";
+    streamHistoryRecords(HISTORY_RECENT_FILE, cutoff, true, chunk);
+    chunk += "]";
+  }
+  if (wantArchive) {
+    chunk += ",\"archive\":[";
+    streamHistoryRecords(HISTORY_ARCHIVE_FILE, cutoff, false, chunk);
+    chunk += "]";
+  }
+  chunk += "}";
+  server.sendContent(chunk);
+  server.sendContent("");  // 结束分块传输
+}
+
+void handleClearHistory() {
+  if (!requireFs()) {
+    return;
+  }
+  if (LittleFS.exists(HISTORY_RECENT_FILE)) {
+    LittleFS.remove(HISTORY_RECENT_FILE);
+  }
+  if (LittleFS.exists(HISTORY_ARCHIVE_FILE)) {
+    LittleFS.remove(HISTORY_ARCHIVE_FILE);
+  }
+  historyRecentCount = 0;
+  historyArchiveCount = 0;
+  historyLastArchiveKey = 0;
+  sendJson(200, "{\"ok\":true,\"history\":" + buildHistoryJson() + "}");
+}
+
+// ---------------- 静态资源服务 ----------------
+
+// HTML 不缓存(上传/升级后立即生效),其余带 hash 的资源缓存一天。
+void sendAssetCacheHeader(const char* mime) {
+  server.sendHeader("Cache-Control", strcmp(mime, "text/html") == 0 ? "no-cache" : "max-age=86400");
+}
+
+// 已上传的网页:/ → /www/index.html(.gz),其余 → /www<uri>(.gz)。
+bool tryServeUploadedAsset(const String& uri) {
+  if (!fsReady) {
+    return false;
+  }
+  String base = String(WEB_FS_DIR) + (uri == "/" ? String("/index.html") : uri);
+  const char* mime = inferAssetMime(uri);
+  bool gz = LittleFS.exists(base + ".gz");
+  String filePath = gz ? base + ".gz" : base;
+  if (!gz && !LittleFS.exists(filePath)) {
+    return false;
+  }
+  File f = LittleFS.open(filePath, "r");
+  if (!f || f.isDirectory()) {
+    return false;
+  }
+  applyCorsHeaders();
+  sendAssetCacheHeader(mime);
+  // streamFile 会为 .gz 自动加 Content-Encoding,但 octet-stream 类型除外,这里补上
+  if (gz && strcmp(mime, "application/octet-stream") == 0) {
     server.sendHeader("Content-Encoding", "gzip");
   }
-  server.sendHeader("Cache-Control", "max-age=86400");
-  server.send_P(200, a.mime.c_str(), (const char*)a.data, a.len);
+  server.streamFile(f, mime);
+  f.close();
+  return true;
 }
 
 #if WEB_UI_ENABLED
-// 发送一条预压缩资源(存于 PROGMEM),带 gzip 头与一天缓存。
+// 发送一条预压缩资源(存于 PROGMEM)。
 void serveAsset(const WebAsset& a) {
   applyCorsHeaders();
   server.sendHeader("Content-Encoding", "gzip");
-  server.sendHeader("Cache-Control", "max-age=86400");
+  sendAssetCacheHeader(a.mime);
   server.send_P(200, a.mime, (const char*)a.data, a.len);
 }
 #endif
 
-// 按请求路径查表:远端资源优先,其次内置 PROGMEM 资源。命中即发送并返回 true。
+// 按请求路径查找:已上传的网页优先,其次固件内置资源。命中即发送并返回 true。
 bool tryServeAsset(const String& uri) {
-  for (int i = 0; i < remoteAssetCount; i++) {
-    if (uri == remoteAssets[i].path) {
-      serveRemoteAsset(remoteAssets[i]);
-      return true;
-    }
+  if (uploadedWebActive() && tryServeUploadedAsset(uri)) {
+    return true;
   }
 #if WEB_UI_ENABLED
   for (size_t i = 0; i < WEB_ASSET_COUNT; i++) {
@@ -1073,6 +1404,9 @@ bool tryServeAsset(const String& uri) {
 }
 
 void handleRoot() {
+  if (captivePortalRedirect()) {
+    return;
+  }
   // 远端热更新资源优先,其次内置 PROGMEM 资源
   if (tryServeAsset("/")) {
     return;
@@ -1080,7 +1414,7 @@ void handleRoot() {
 #if WEB_UI_ENABLED
   sendJson(404, "{\"error\":\"index.html not bundled\"}");
 #else
-  sendJson(200, "{\"name\":\"SunBox\",\"message\":\"Use /api/status, /api/rules, /api/config/reset, /api/power, /api/relays, /api/pins\",\"configPostFormat\":\"JSON or form fields\"}");
+  sendJson(200, "{\"name\":\"SunBox\",\"message\":\"Use /api/status, /api/rules, /api/config/reset, /api/power, /api/relays, /api/pins, /api/wifi, /api/history; upload firmware / web ui at /update\",\"configPostFormat\":\"JSON or form fields\"}");
 #endif
 }
 
@@ -1360,11 +1694,163 @@ void handleUpdatePins() {
   sendJson(200, String("{\"ok\":true,\"pins\":") + buildPinsJson() + "}");
 }
 
+// ====== WiFi 配网 ======
+
+// 配网页(热点模式下强制门户弹出,也可在局域网内经 /wifi 访问)。
+const char WIFI_PORTAL_HTML[] PROGMEM = R"rawliteral(<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SunBox WiFi</title>
+<style>body{font-family:sans-serif;max-width:420px;margin:24px auto;padding:0 16px;color:#222}
+input,select,button{width:100%;box-sizing:border-box;padding:10px;margin:6px 0 12px;font-size:16px}
+button{background:#d97706;border:0;color:#fff;border-radius:6px}button.alt{background:#6b7280}
+#st{padding:10px;background:#f3f4f6;border-radius:6px;white-space:pre-line;margin-bottom:12px}</style></head>
+<body><h2>SunBox WiFi 配置</h2>
+<div id="st">读取状态中...</div>
+<label>附近网络</label><select id="list" onchange="if(this.value)$('ssid').value=this.value"><option value="">扫描中...</option></select>
+<label>名称 (SSID)</label><input id="ssid" maxlength="32" autocomplete="off">
+<label>密码(开放网络留空)</label><input id="pw" type="password" maxlength="63">
+<button onclick="save()">保存并连接</button>
+<button class="alt" onclick="scan()">重新扫描</button>
+<script>
+function $(i){return document.getElementById(i)}
+function status(){fetch('/api/wifi').then(function(r){return r.json()}).then(function(d){
+var t=d.connected?('已连接 '+d.ssid+'\nIP: '+d.ip+'\n请让手机回到该网络,访问 http://'+d.ip):(d.ssid?('正在连接 '+d.ssid+' ...'+(d.lastError?'\n上次失败: '+d.lastError:'')):'尚未配置 WiFi');
+$('st').textContent=t}).catch(function(){})}
+function scan(){fetch('/api/wifi/scan').then(function(r){return r.json()}).then(function(d){
+if(d.scanning){setTimeout(scan,1500);return}
+var s=$('list');s.innerHTML='<option value="">-- 选择网络 --</option>';
+d.networks.forEach(function(n){var o=document.createElement('option');o.value=n.ssid;o.textContent=n.ssid+' ('+n.rssi+' dBm)'+(n.secure?'':' 开放');s.appendChild(o)})
+}).catch(function(){setTimeout(scan,3000)})}
+function save(){var b=JSON.stringify({ssid:$('ssid').value,password:$('pw').value});
+fetch('/api/wifi',{method:'POST',headers:{'Content-Type':'application/json'},body:b}).then(function(r){return r.json()}).then(function(d){
+$('st').textContent=d.ok?'已保存,正在连接...\n手机可能短暂断开热点,断开后请重新连接 SunBox 热点查看结果':('失败: '+d.error)}).catch(function(){})}
+scan();status();setInterval(status,3000);
+</script></body></html>)rawliteral";
+
+String buildWifiJson() {
+  bool connected = WiFi.status() == WL_CONNECTED;
+  String json = "{";
+  json += "\"configured\":" + String(wifiSsid.length() > 0 ? "true" : "false") + ",";
+  json += "\"ssid\":\"" + jsonEscape(wifiSsid) + "\",";
+  json += "\"connected\":" + String(connected ? "true" : "false") + ",";
+  json += "\"ip\":\"" + (connected ? WiFi.localIP().toString() : String("")) + "\",";
+  json += "\"rssi\":" + (connected ? String(WiFi.RSSI()) : String("null")) + ",";
+  json += "\"lastError\":\"" + jsonEscape(wifiLastError) + "\",";
+  json += "\"apActive\":" + String(apActive ? "true" : "false") + ",";
+  json += "\"apSsid\":\"" + jsonEscape(apSsid) + "\",";
+  json += "\"apIp\":\"" + (apActive ? WiFi.softAPIP().toString() : String("")) + "\"";
+  json += "}";
+  return json;
+}
+
+// 热点模式下,访问非本机地址的请求(手机系统的联网探测)一律重定向到配网页,触发强制门户。
+bool captivePortalRedirect() {
+  if (!apActive) {
+    return false;
+  }
+  String host = server.hostHeader();
+  String apIp = WiFi.softAPIP().toString();
+  if (host.length() == 0 || host == apIp) {
+    return false;
+  }
+  if (WiFi.status() == WL_CONNECTED && host == WiFi.localIP().toString()) {
+    return false;
+  }
+  server.sendHeader("Location", "http://" + apIp + "/wifi", true);
+  server.send(302, "text/plain", "");
+  return true;
+}
+
+void handleWifiPortal() {
+  server.send_P(200, "text/html; charset=utf-8", WIFI_PORTAL_HTML);
+}
+
+void handleGetWifi() {
+  sendJson(200, buildWifiJson());
+}
+
+void handleUpdateWifi() {
+  String ssid;
+  String password;
+
+  bool hasJsonBody = server.hasArg("plain") && server.arg("plain").length() > 0;
+  if (hasJsonBody) {
+    String body = server.arg("plain");
+    if (!tryReadJsonString(body, "ssid", ssid)) {
+      sendJson(400, "{\"error\":\"invalid json body, expected {\\\"ssid\\\":\\\"...\\\",\\\"password\\\":\\\"...\\\"}\"}");
+      return;
+    }
+    tryReadJsonString(body, "password", password);  // 可选,开放网络留空
+  } else {
+    if (!server.hasArg("ssid")) {
+      sendJson(400, "{\"error\":\"missing required field 'ssid'\"}");
+      return;
+    }
+    ssid = server.arg("ssid");
+    password = server.arg("password");
+  }
+
+  if (ssid.length() < 1 || ssid.length() > 32) {
+    sendJson(400, "{\"error\":\"ssid must be 1..32 chars\"}");
+    return;
+  }
+  if (password.length() > 0 && (password.length() < 8 || password.length() > 63)) {
+    sendJson(400, "{\"error\":\"password must be empty or 8..63 chars\"}");
+    return;
+  }
+
+  wifiSsid = ssid;
+  wifiPassword = password;
+  wifiLastError = "";
+  saveWifiConfig();
+  wifiReconnectRequested = true;  // 由 loop 断开当前连接并用新凭据重连
+
+  sendJson(200, String("{\"ok\":true,\"wifi\":") + buildWifiJson() + "}");
+}
+
+// 异步扫描:首次/缓存过期时启动扫描并返回 scanning=true,调用方轮询直到拿到结果。
+void handleWifiScan() {
+  int n = WiFi.scanComplete();
+  if (n == WIFI_SCAN_RUNNING) {
+    sendJson(200, "{\"scanning\":true,\"networks\":" + wifiScanJson + "}");
+    return;
+  }
+  if (n >= 0) {
+    String list = "[";
+    int added = 0;
+    for (int i = 0; i < n; i++) {
+      String name = WiFi.SSID(i);
+      if (name.length() == 0) continue;
+      String entry = "\"ssid\":\"" + jsonEscape(name) + "\"";
+      if (list.indexOf(entry) >= 0) continue;  // 同名多 AP 只列一次(扫描结果按信号强度降序)
+      if (added++ > 0) list += ",";
+      list += "{" + entry;
+      list += ",\"rssi\":" + String(WiFi.RSSI(i));
+      list += ",\"secure\":" + String(WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "false" : "true");
+      list += "}";
+    }
+    list += "]";
+    WiFi.scanDelete();
+    wifiScanJson = list;
+    wifiScanDoneTime = millis();
+  }
+  bool stale = wifiScanDoneTime == 0 || millis() - wifiScanDoneTime > WIFI_SCAN_CACHE_MS;
+  if (stale) {
+    WiFi.scanNetworks(true);
+    sendJson(200, "{\"scanning\":true,\"networks\":" + wifiScanJson + "}");
+    return;
+  }
+  sendJson(200, "{\"scanning\":false,\"networks\":" + wifiScanJson + "}");
+}
+
 void handleNotFound() {
   // CORS 预检请求(OPTIONS):浏览器跨域 POST/GET 前会先发 OPTIONS 探测,这里统一放行
   if (server.method() == HTTP_OPTIONS) {
     applyCorsHeaders();
     server.send(204, "text/plain", "");
+    return;
+  }
+  if (captivePortalRedirect()) {
     return;
   }
 #if WEB_UI_ENABLED
@@ -1387,9 +1873,20 @@ void setupWebServer() {
   server.on("/api/relays", HTTP_POST, handleRelays);
   server.on("/api/pins", HTTP_GET, handleGetPins);
   server.on("/api/pins", HTTP_POST, handleUpdatePins);
+  server.on("/update", HTTP_GET, handleUpdatePage);
+  server.on("/api/firmware", HTTP_GET, handleGetFirmware);
+  server.on("/api/firmware", HTTP_POST, handleFirmwareUploadDone, handleFirmwareUploadData);
   server.on("/api/webui", HTTP_GET, handleGetWebUi);
-  server.on("/api/webui/config", HTTP_POST, handleUpdateWebUiConfig);
-  server.on("/api/webui/check", HTTP_POST, handleWebUiCheck);
+  server.on("/api/webui/begin", HTTP_POST, handleWebUiBegin);
+  server.on("/api/webui/upload", HTTP_POST, handleWebUiUploadDone, handleWebUiUploadData);
+  server.on("/api/webui/commit", HTTP_POST, handleWebUiCommit);
+  server.on("/api/webui/reset", HTTP_POST, handleWebUiReset);
+  server.on("/wifi", HTTP_GET, handleWifiPortal);
+  server.on("/api/wifi", HTTP_GET, handleGetWifi);
+  server.on("/api/wifi", HTTP_POST, handleUpdateWifi);
+  server.on("/api/wifi/scan", HTTP_GET, handleWifiScan);
+  server.on("/api/history", HTTP_GET, handleGetHistory);
+  server.on("/api/history/clear", HTTP_POST, handleClearHistory);
   server.onNotFound(handleNotFound);
   server.begin();
   webServerStarted = true;
@@ -1404,60 +1901,179 @@ void startTimeService() {
   Serial.println("NTP time service started.");
 }
 
-void onWiFiConnected() {
-  Serial.println("WiFi connected.");
-  Serial.print("IP address: ");
-  Serial.println(WiFi.localIP());
-
-  if (!timeServiceStarted) {
-    startTimeService();
-  }
-
+void ensureWebServer() {
   if (!webServerStarted) {
     setupWebServer();
   }
 }
 
-void startWiFiConnection() {
+void onWiFiConnected() {
+  Serial.println("WiFi connected.");
+  Serial.print("IP address: ");
+  Serial.println(WiFi.localIP());
+  wifiLastError = "";
+
+  if (!timeServiceStarted) {
+    startTimeService();
+  }
+
+  ensureWebServer();
+}
+
+// 开启配网热点(AP+STA,STA 仍在后台重试)并启动 DNS 强制门户。
+void startConfigAP() {
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(apSsid.c_str(), AP_PASSWORD);
+  dnsServer.start(DNS_PORT, "*", WiFi.softAPIP());
+  apActive = true;
+  apStopAt = 0;
+  ensureWebServer();
+  Serial.print("Config AP started: ");
+  Serial.print(apSsid);
+  Serial.print(" / ");
+  Serial.print(AP_PASSWORD);
+  Serial.print(", portal http://");
+  Serial.print(WiFi.softAPIP());
+  Serial.println("/wifi");
+}
+
+void stopConfigAP() {
+  dnsServer.stop();
+  WiFi.softAPdisconnect(true);
   WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  apActive = false;
+  apStopAt = 0;
+  Serial.println("Config AP stopped.");
+}
+
+void startWiFiConnection() {
+  WiFi.mode(apActive ? WIFI_AP_STA : WIFI_STA);
+  WiFi.begin(wifiSsid.c_str(), wifiPassword.c_str());
   wifiConnectStartTime = millis();
   wifiConnectionInProgress = true;
 
-  Serial.println("Starting WiFi connection...");
+  Serial.println("Starting WiFi connection to " + wifiSsid + "...");
+}
+
+const char* describeWifiFailure(wl_status_t status) {
+  if (status == WL_NO_SSID_AVAIL) return "ssid not found";
+  if (status == WL_CONNECT_FAILED) return "connect failed (wrong password?)";
+  return "connect timeout";
 }
 
 void handleWiFiConnection() {
-  wl_status_t status = WiFi.status();
+  unsigned long now = millis();
 
-  if (status == WL_CONNECTED) {
-    if (wifiConnectionInProgress) {
-      wifiConnectionInProgress = false;
-      onWiFiConnected();
+  // 新凭据:断开当前连接,立即用新凭据重连
+  if (wifiReconnectRequested) {
+    wifiReconnectRequested = false;
+    WiFi.disconnect(false, false);
+    wifiWasConnected = false;
+    wifiDownSince = now;
+    wifiConnectionInProgress = false;
+    if (wifiSsid.length() > 0) {
+      startWiFiConnection();
     }
     return;
   }
 
-  unsigned long now = millis();
+  wl_status_t status = WiFi.status();
+
+  if (status == WL_CONNECTED) {
+    wifiConnectionInProgress = false;
+    if (!wifiWasConnected) {
+      wifiWasConnected = true;
+      onWiFiConnected();
+    }
+    // STA 已连上:热点再保留一段时间,让配网页能看到新 IP,然后关闭
+    if (apActive) {
+      if (apStopAt == 0) {
+        apStopAt = now + WIFI_AP_LINGER_MS;
+      } else if ((long)(now - apStopAt) >= 0) {
+        stopConfigAP();
+      }
+    }
+    return;
+  }
+
+  if (wifiWasConnected) {
+    wifiWasConnected = false;
+    wifiDownSince = now;
+    Serial.println("WiFi disconnected.");
+  }
+  apStopAt = 0;
+
+  // 未配置凭据,或连续断开超过阈值 → 开启配网热点
+  if (!apActive && (wifiSsid.length() == 0 || now - wifiDownSince >= WIFI_AP_FALLBACK_MS)) {
+    startConfigAP();
+  }
+  if (wifiSsid.length() == 0) {
+    return;
+  }
 
   if (wifiConnectionInProgress) {
     if (now - wifiConnectStartTime >= WIFI_CONNECT_TIMEOUT_MS) {
       wifiConnectionInProgress = false;
       lastWiFiRetryTime = now;
-      WiFi.disconnect(true, true);
+      wifiLastError = describeWifiFailure(status);
+      WiFi.disconnect(false, false);
       Serial.println("WiFi connect timeout, will retry...");
     }
     return;
   }
 
-  if (now - lastWiFiRetryTime >= WIFI_RETRY_INTERVAL_MS) {
+  // 热点模式下 STA 重试会让热点短暂掉线:有手机连着时暂停重试(最多 5 分钟,
+  // 防止手机一直挂在热点上导致永远不重连),且放慢重试频率
+  if (apActive && WiFi.softAPgetStationNum() > 0 && now - lastWiFiRetryTime < WIFI_AP_CLIENT_PAUSE_MAX_MS) {
+    return;
+  }
+  unsigned long retryInterval = apActive ? WIFI_AP_RETRY_INTERVAL_MS : WIFI_RETRY_INTERVAL_MS;
+  if (now - lastWiFiRetryTime >= retryInterval) {
     startWiFiConnection();
   }
 }
 
 void handleWebServer() {
-  if (webServerStarted && WiFi.status() == WL_CONNECTED) {
+  if (apActive) {
+    dnsServer.processNextRequest();
+  }
+  if (webServerStarted) {
     server.handleClient();
+  }
+}
+
+// ====== OTA 健康确认 / 回滚 ======
+
+// 覆盖 Arduino 核心的弱符号:OTA 后首次启动不自动确认,由 handleOtaVerify 判定健康后再确认。
+// C 链接由文件顶部的声明提供(这里不能写 extern "C",会扰乱 Arduino 的原型自动生成)。
+bool verifyRollbackLater() {
+  return true;
+}
+
+void checkOtaPendingVerify() {
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  esp_ota_img_states_t state;
+  if (esp_ota_get_state_partition(running, &state) == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY) {
+    otaPendingVerify = true;
+    Serial.println("New firmware pending verification (needs WiFi within 5 min).");
+  }
+}
+
+// 新固件连上 WiFi 即视为健康并确认;超时未连上 → 标记无效并回滚到旧固件重启。
+void handleOtaVerify() {
+  if (!otaPendingVerify) {
+    return;
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    esp_ota_mark_app_valid_cancel_rollback();
+    otaPendingVerify = false;
+    fwLastResult = "firmware " + String(FIRMWARE_VERSION) + " verified";
+    Serial.println("Firmware verified, rollback cancelled.");
+    return;
+  }
+  if (millis() > OTA_VERIFY_TIMEOUT_MS) {
+    Serial.println("Firmware verification timed out, rolling back...");
+    esp_ota_mark_app_invalid_rollback_and_reboot();
   }
 }
 
@@ -1495,30 +2111,48 @@ void logStatusIfNeeded() {
 void setup() {
   Serial.begin(115200);
 #if ARDUINO_USB_CDC_ON_BOOT
-  // ESP32-C3 原生 USB：等待 USB CDC 端口被主机打开后再继续，否则开机初期的日志会丢失
-  while (!Serial) {
+  // ESP32-C3 原生 USB：等待 USB CDC 端口被主机打开，以免丢失开机日志。
+  // 最多等 3 秒：无电脑(USB 充电头供电、OTA 后自动重启)时不能卡在这里。
+  unsigned long serialWaitStart = millis();
+  while (!Serial && millis() - serialWaitStart < 3000) {
     delay(10);
   }
 #endif
   delay(1000);
 
+  Serial.print("SunBox firmware ");
+  Serial.println(FIRMWARE_VERSION);
+
   loadConfig();
   loadPins();
-  loadWebUiConfig();
+  loadWifiConfig();
+  checkOtaPendingVerify();
   setupRelayPins();
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
   initAHT20();
   controlTemperature();
-  startWiFiConnection();
+  initFileSystem();
+  initHistory();
+
+  uint64_t mac = ESP.getEfuseMac();
+  char suffix[5];
+  snprintf(suffix, sizeof(suffix), "%02X%02X", (uint8_t)(mac >> 32), (uint8_t)(mac >> 40));
+  apSsid = String(AP_SSID_PREFIX) + suffix;
+
+  WiFi.persistent(false);  // 凭据由本程序存 Preferences,不让 WiFi 驱动再存一份
+  if (wifiSsid.length() > 0) {
+    startWiFiConnection();
+  }
 }
 
 void loop() {
   handleWiFiConnection();
   handleWebServer();
+  handleOtaVerify();
   readTemperatureIfNeeded();
   logStatusIfNeeded();
-  handleWebUpdateSchedule();
-  tickWebUpdate();
+  recordHistoryIfNeeded();
+  handleScheduledReboot();
 
   delay(10);
 }

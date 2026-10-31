@@ -1,100 +1,105 @@
-# SETUP.md — 烧录前配置清单
+# SETUP.md — 烧录与配置清单
 
-每次编译上传 `SunBox.ino` 前，对照本清单确认需要改的内容。
-分两类：**① 必须改源码**（编译期硬编码，改了要重烧）、**② 有默认值，运行时可用 API 改**（首次烧录不必动）。
+分三类：**① 编译期配置**（改了要重新编译）、**② 运行时配置**（开机后用手机/API 配，存 NVS，重启不丢）、**③ 之后的升级方式**。
 
 ---
 
-## ① 必须改源码（编译期硬编码）
+## ① 编译期配置
 
-这些写死在 `SunBox.ino` 顶部，**改了必须重新编译上传**，运行时无法修改。
+这些写死在 `SunBox.ino` 顶部，改了必须重新编译。
 
-| # | 配置项 | 位置(符号名) | 当前默认值 | 说明 |
+| # | 配置项 | 符号名 | 当前默认值 | 说明 |
 |---|---|---|---|---|
-| 1 | **WiFi SSID** | `WIFI_SSID`（约 L58） | `"SuperWifiNo.2"` | ⚠️ **必填**，改成你的 WiFi 名 |
-| 2 | **WiFi 密码** | `WIFI_PASSWORD`（约 L59） | `"wifimimashi8ge1"` | ⚠️ **必填**，改成你的 WiFi 密码 |
-| 3 | I2C SDA 引脚 | `I2C_SDA_PIN`（约 L74） | `1` | 由 AHT20 接线决定，确认接线后填 |
-| 4 | I2C SCL 引脚 | `I2C_SCL_PIN`（约 L75） | `0` | 由 AHT20 接线决定，确认接线后填 |
-| 5 | 继电器极性 | `RELAY_ACTIVE_LOW`（约 L71） | `false` | 低电平触发模块填 `true`，高电平填 `false` |
-| 6 | NTP 服务器 1 | `NTP_SERVER_1`（约 L66） | `"pool.ntp.org"` | 一般不用改，特殊网络环境才动 |
-| 7 | NTP 服务器 2 | `NTP_SERVER_2`（约 L67） | `"ntp.aliyun.com"` | 同上 |
-| 8 | 时区偏移 | `GMT_OFFSET_SECONDS`（约 L68） | `8 * 3600`（UTC+8） | 改地区时算：`时区小时 * 3600` |
-| 9 | 夏令时偏移 | `DAYLIGHT_OFFSET_SECONDS`（约 L69） | `0` | 中国填 `0` |
+| 1 | I2C SDA 引脚 | `I2C_SDA_PIN` | `1` | 由 AHT20 接线决定 |
+| 2 | I2C SCL 引脚 | `I2C_SCL_PIN` | `0` | 由 AHT20 接线决定 |
+| 3 | 继电器极性 | `RELAY_ACTIVE_LOW` | `false` | 低电平触发模块填 `true`，高电平填 `false` |
+| 4 | NTP 服务器 | `NTP_SERVER_1` / `NTP_SERVER_2` | `pool.ntp.org` / `ntp.aliyun.com` | 一般不用改 |
+| 5 | 时区偏移 | `GMT_OFFSET_SECONDS` | `8 * 3600`（UTC+8） | `时区小时 * 3600` |
+| 6 | 夏令时偏移 | `DAYLIGHT_OFFSET_SECONDS` | `0` | 中国填 `0` |
+| 7 | 配网热点密码 | `AP_PASSWORD` | `sunbox123` | 至少 8 位 |
+| 8 | 固件版本号 | `FIRMWARE_VERSION` | `1.1.0` | 每次发布新固件前手动改，用于在 `/update` 页面确认升级是否生效 |
+| 9 | 出厂 WiFi（可选） | `DEFAULT_WIFI_SSID` / `DEFAULT_WIFI_PASSWORD` | 空 | 只在 NVS 里没有凭据时使用；**留空即可，不要把真实密码提交进 git** |
 
-> **最关键的是第 1、2 项 WiFi 凭据**——不改的话设备连不上网，后面所有功能都跑不起来。
-> 设备没有配网门户，换 WiFi 必须 改源码 → 重编译 → 重烧录。
+### IDE / 工具设置（必做）
 
-### IDE / 工具设置（不是源码，但同样必做）
-
-| 配置项 | 在哪设置 | 值 | 原因 |
+| 配置项 | Arduino IDE `工具` 菜单 | 值 | 原因 |
 |---|---|---|---|
-| **USB CDC On Boot** | Arduino IDE: `工具` 菜单 | **Enabled** | ESP32-C3 原生 USB，不开则 `Serial.print` 完全无输出 |
-| 串口波特率 | 串口监视器 | `115200` | 与代码 `Serial.begin(115200)` 一致 |
-| 开发板包 | Arduino IDE 板管理器 | `esp32` by Espressif | 选对 ESP32-C3 板型 |
+| 开发板 | 开发板 | ESP32C3 Dev Module（`esp32` by Espressif） | |
+| Partition Scheme | Partition Scheme | 建议选 Minimal SPIFFS | 实际分区由项目里的 `partitions.csv` 决定（两个 1.75MB OTA 分区 + 384KB 文件系统，存上传的网页和温湿度历史），菜单选什么都不影响。选 Minimal SPIFFS 只是让编译时显示的大小上限接近实际值（显示 1.9MB，实际 1.75MB） |
+| **USB CDC On Boot** | USB CDC On Boot | **Enabled** | ESP32-C3 原生 USB，不开则串口无输出 |
+| 串口波特率 | 串口监视器 | `115200` | |
+
+arduino-cli 等价写法：
+
+```bash
+arduino-cli compile --fqbn "esp32:esp32:esp32c3:PartitionScheme=min_spiffs,CDCOnBoot=cdc" SunBox.ino
+arduino-cli upload  -p COM3 --fqbn "esp32:esp32:esp32c3:PartitionScheme=min_spiffs,CDCOnBoot=cdc" SunBox.ino
+```
+
+> **第一次必须用 USB 烧录**（OTA 不能改分区表，`partitions.csv` 只有 USB 烧录时才会写进设备）。之后就可以通过网页上传固件了。
+> 分区变了以后文件系统会自动重新格式化，之前上传的网页和历史记录会清空，需要重新上传网页。
+> NVS 位置不变，已有的温控规则、引脚配置不会丢。
 
 ---
 
-## ② 有默认值，运行时可用 API 改
+## ② 运行时配置（首次烧录不必动源码）
 
-这些**首次烧录不用动**，开机后通过 HTTP API 配置并持久化到 NVS（重启不丢）。
-只在源码里定义了"出厂默认值"，改默认值也只是改变重置后的基准。
+### WiFi 配网
 
-| 配置项 | 出厂默认值（源码符号） | 运行时配置方式 |
+1. 上电。设备里没有 WiFi 凭据，或者连续 60 秒连不上已存的网络时，会开启热点：
+   - 名称 `SunBox-XXXX`（MAC 后 4 位，串口日志里也会打印）
+   - 密码 `sunbox123`
+2. 手机连上热点后，一般会自动弹出配网页；没弹出就用浏览器打开 `http://192.168.4.1/wifi`。
+3. 选择网络、输入密码，点“保存并连接”。连上后页面会显示设备在新网络里的 IP，热点约 60 秒后自动关闭。
+
+换环境时同样操作：旧网络连不上 → 60 秒后热点自动出现。已经在局域网里时，也可以直接调 `POST /api/wifi` 改网络（见 `API.md`）。
+
+### 其他
+
+| 配置项 | 出厂默认值 | 运行时配置方式 |
 |---|---|---|
-| 温控规则（昼夜时间/温度阈值/角色） | `DEFAULT_CONFIG`（约 L52） | `POST /api/rules`、重置 `POST /api/config/reset` |
-| 继电器引脚映射（4 路 GPIO） | `DEFAULT_RELAY_*_PIN`（约 L78–81）：3/4/5/7 | `POST /api/pins` |
-| **Web UI 远程热更新**（manifestUrl / 轮询间隔 / 版本） | `manifestUrl` 默认**空**（=禁用） | `POST /api/webui/config`、`POST /api/webui/check` |
+| 温控规则（昼夜时间/温度阈值/角色） | `DEFAULT_CONFIG` | `POST /api/rules`、重置 `POST /api/config/reset` |
+| 继电器引脚映射 | `DEFAULT_RELAY_*_PIN`：3/4/5/7 | `POST /api/pins` |
 
-### 远程热更新（Web UI Hotfix）服务器配置
+### 温湿度历史
 
-这是设备唯一需要从外部填写的“服务器地址”，用于在不重烧固件的前提下热更新网页 UI。
-**它不在源码里**，是运行时通过 API 配置并持久化到 NVS（键 `mfUrl`）；不配则禁用此功能，设备用内置 UI。
+不需要配置。时间同步（连上 WiFi 后 NTP 自动同步）后，设备每 10 分钟记录一次温湿度（10 分钟内的平均值）：
 
-要启用，需提前准备三样东西：
+- 最近 7 天的记录全部保留。
+- 7 天以前的，每天只保留 00:00、06:00、12:00、18:00 四条，保存 2 年。
 
-| 准备项 | 说明 |
-|---|---|
-| ① 一台 **HTTP 服务器** | 托管 `web/` 目录（含所有 `*.gz` + `manifest.json`）。任何静态 HTTP 服务器均可（nginx / GitHub Pages / 对象存储 / `python -m http.server`）。**仅支持 `http://`，不支持 HTTPS**。 |
-| ② **`manifest.json`** | 资源清单，描述每个 gzip 文件的 path / 下载 url / size / sha256。格式见 [`web/MANIFEST_SPEC.md`](./web/MANIFEST_SPEC.md)（可手写或用任意工具生成，不强制用 ps1）。 |
-| ③ **服务器可被设备访问** | 设备与服务器同处一个可互通的网络（通常是同一局域网，或公网 IP）。设备首次开机检查时必须能连到该 URL。 |
-
-准备好后，在设备上填写该地址（即 manifest.json 的完整 URL）：
-
-```
-POST /api/webui/config
-{ "manifestUrl": "http://192.168.1.50/sunbox/manifest.json", "intervalMin": 60 }
-
-POST /api/webui/check    # 立即拉取一次
-GET  /api/webui          # 看 state / lastResult / installedVersion
-```
-
-| 字段 | 必填 | 默认 | 说明 |
-|---|---|---|---|
-| `manifestUrl` | 是 | 空（禁用） | manifest.json 的**绝对地址**，必须 `http://` 开头，最长 200 字符。填空字符串可随时禁用热更新。改了 URL 会清空已装版本，强制下次重拉。 |
-| `intervalMin` | 否 | `60` | 自动轮询间隔（分钟），`0` = 只开机检查一次不轮询，范围 `0–10080`。 |
-
-> **不配也能正常运行**：`manifestUrl` 默认为空 = 远程热更新关闭，设备始终用固件内置的 UI（`web_assets.gz.h` 编进 flash 的那套）。远程资源仅驻 RAM、重启丢失，断网时自动回退内置 UI。
+数据在 `GET /api/history`，清空用 `POST /api/history/clear`。时区由 `GMT_OFFSET_SECONDS` 决定，改了时区之后，已归档记录的时段划分不会自动更正。
 
 ---
 
-## 快速检查清单（烧录前过一遍）
+## ③ 之后的升级（不用插 USB）
 
-**必做：**
-- [ ] `WIFI_SSID` / `WIFI_PASSWORD` 改成真实 WiFi 凭据
-- [ ] `I2C_SDA_PIN` / `I2C_SCL_PIN` 与实际 AHT20 接线一致（实测 SDA=1, SCL=0）
+打开 `http://<设备IP>/update`：
+
+- **固件**：Arduino IDE `项目 → 导出已编译的二进制文件`，然后上传 `build/esp32.esp32.esp32c3/SunBox.ino.bin`。
+  - 注意选 `SunBox.ino.bin`，**不是** `merged.bin` 或 `bootloader.bin`。
+  - 写入并校验成功后设备会自动重启。
+  - 新固件 5 分钟内连不上 WiFi，或者启动后崩溃，会自动回滚到旧固件。
+- **网页 UI**：选择 `web/` 文件夹上传（只传 `*.gz`），全部成功后才替换。也可以一键“恢复固件内置网页”。
+
+> 上传接口没有密码，同一局域网内的任何设备都能访问。
+
+---
+
+## 快速检查清单
+
+**首次烧录（USB）：**
+- [ ] 用 USB 烧录（让 `partitions.csv` 生效）
+- [ ] USB CDC On Boot = Enabled
+- [ ] `I2C_SDA_PIN` / `I2C_SCL_PIN` 与接线一致（实测 SDA=1, SCL=0）
 - [ ] `RELAY_ACTIVE_LOW` 与继电器模块极性一致
-- [ ] `GMT_OFFSET_SECONDS` 与你所在时区一致
-- [ ] IDE 设置 `USB CDC On Boot: Enabled`
-- [ ] 串口波特率 `115200`
+- [ ] `GMT_OFFSET_SECONDS` 与时区一致
+- [ ] 烧录后连热点 `SunBox-XXXX` 完成配网
 
-**可选（运行时再配也行）：**
-- [ ] 温控规则 / 引脚映射是否要改默认值（否则开机用 `DEFAULT_CONFIG`）
-- [ ] 是否启用 **Web UI 远程热更新**：
-  - [ ] 已备好一台 **HTTP 服务器**托管 `web/`（含 `*.gz` + `manifest.json`）
-  - [ ] 已生成 [`manifest.json`](./web/MANIFEST_SPEC.md)（含正确 version / size / sha256）
-  - [ ] 服务器 URL 可被设备访问（同局域网或公网）
-  - [ ] 烧录后调 `POST /api/webui/config` 填入 `manifestUrl`
-  - 否则设备默认用内置 UI（`manifestUrl` 为空）
+**后续升级：**
+- [ ] 改 `FIRMWARE_VERSION`
+- [ ] 导出二进制文件 → `/update` 上传 `SunBox.ino.bin`
+- [ ] 刷新 `/update`，确认版本号已变、`pendingVerify` 已变为 false
 
 ---
 
